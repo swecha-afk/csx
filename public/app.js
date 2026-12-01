@@ -58,6 +58,24 @@ function extractionLabel(body) {
   return `Extraction state: ${body.extraction_state || 'not started'}.`;
 }
 
+function enrichmentLabel(body) {
+  const skipped = body.enrichment_skipped || [];
+  const errors = body.enrichment_errors || [];
+  const mxSkipped = skipped.some((item) => item.check === 'mx');
+  const mxError = errors.find((item) => item.check === 'mx' && item.kind === 'network');
+  const mxLabel = body.domain_valid === true ? 'MX found' : body.domain_valid === false
+    ? 'No usable MX' : mxSkipped ? 'MX skipped' : mxError ? `MX failed (${mxError.code})` : 'MX unavailable';
+  const websiteSkipped = skipped.some((item) => item.check === 'website');
+  const websiteError = errors.find((item) => item.check === 'website' && item.kind === 'network');
+  const websiteLabel = body.website_status_code
+    ? `Website HTTP ${body.website_status_code}${body.website_title ? ` · ${body.website_title}` : ''}`
+    : body.website_live === false ? 'Website not live'
+      : websiteSkipped ? 'Website skipped'
+        : websiteError ? `Website failed (${websiteError.code})` : 'Website unavailable';
+  const state = body.enrichment_state || 'not_started';
+  return `Enrichment ${state}: ${mxLabel}; ${websiteLabel}.`;
+}
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const button = form.querySelector('button[type="submit"]');
@@ -73,7 +91,7 @@ form.addEventListener('submit', async (event) => {
     if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status}).`);
     showResult(
       singleResult,
-      `${body.duplicate ? 'Existing lead' : 'Saved lead'} ${body.lead_id}. ${extractionLabel(body)}`,
+      `${body.duplicate ? 'Existing lead' : 'Saved lead'} ${body.lead_id}. ${extractionLabel(body)} ${enrichmentLabel(body)}`,
       body.extraction_state === 'failed' ? 'error' : 'success'
     );
   } catch (error) {
@@ -113,7 +131,7 @@ uploadButton.addEventListener('click', async () => {
       status.textContent = row.status === 'duplicate' ? 'Duplicate' : row.status === 'saved' ? 'Saved' : 'Error';
       const detail = document.createElement('td');
       detail.textContent = row.lead_id
-        ? `${row.duplicate ? 'Existing lead' : 'Lead'} ${row.lead_id}. ${extractionLabel(row)}`
+        ? `${row.duplicate ? 'Existing lead' : 'Lead'} ${row.lead_id}. ${extractionLabel(row)} ${enrichmentLabel(row)}`
         : row.error?.message || 'Not recoverable';
       tr.append(line, status, detail);
       resultsBody.append(tr);

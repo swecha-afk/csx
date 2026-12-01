@@ -3,6 +3,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { Resolver } = require('node:dns').promises;
+const https = require('node:https');
+const { isIP } = require('node:net');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -15,12 +18,16 @@ const MAX_CSV_BYTES = 2 * 1024 * 1024;
 const MAX_CSV_ROWS = 500;
 const SOURCES = new Set(['email', 'form', 'dm', 'transcript']);
 const DEDUPE_SCHEMA_VERSION = 2;
-const CURRENT_SCHEMA_VERSION = 3;
+const CURRENT_SCHEMA_VERSION = 4;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
 const GEMINI_TIMEOUT_MS = readPositiveInteger(process.env.GEMINI_TIMEOUT_MS, 15000, 60000);
 const GEMINI_MIN_INTERVAL_MS = readNonNegativeInteger(process.env.GEMINI_MIN_INTERVAL_MS, 4000, 60000);
+const DNS_TIMEOUT_MS = readPositiveInteger(process.env.DNS_TIMEOUT_MS, 4000, 30000);
+const WEBSITE_TIMEOUT_MS = readPositiveInteger(process.env.WEBSITE_TIMEOUT_MS, 6000, 30000);
+const WEBSITE_MAX_BYTES = readPositiveInteger(process.env.WEBSITE_MAX_BYTES, 512 * 1024, 2 * 1024 * 1024);
 const LLM_TEST_MODE = process.env.NODE_ENV === 'test' ? (process.env.CSX_LLM_TEST_MODE || '') : '';
+const ENRICHMENT_TEST_MODE = process.env.NODE_ENV === 'test' ? (process.env.CSX_ENRICHMENT_TEST_MODE || '') : '';
 const EXTRACTION_FIELDS = [
   'contact_name', 'email', 'company_name', 'company_domain', 'budget',
   'intent', 'urgency', 'summary', 'confidence_score',
@@ -71,7 +78,10 @@ db.exec(`
     extraction_error_code TEXT,
     extraction_error TEXT,
     extraction_error_at TEXT,
-    extraction_updated_at TEXT
+    extraction_updated_at TEXT,
+    enrichment_state TEXT NOT NULL DEFAULT 'not_started',
+    enrichment_json TEXT,
+    enrichment_updated_at TEXT
   );
 `);
 
@@ -95,6 +105,9 @@ function migrateDedupeSchema() {
     if (!columns.has('extraction_error')) db.exec('ALTER TABLE leads ADD COLUMN extraction_error TEXT');
     if (!columns.has('extraction_error_at')) db.exec('ALTER TABLE leads ADD COLUMN extraction_error_at TEXT');
     if (!columns.has('extraction_updated_at')) db.exec('ALTER TABLE leads ADD COLUMN extraction_updated_at TEXT');
+    if (!columns.has('enrichment_state')) db.exec("ALTER TABLE leads ADD COLUMN enrichment_state TEXT NOT NULL DEFAULT 'not_started'");
+    if (!columns.has('enrichment_json')) db.exec('ALTER TABLE leads ADD COLUMN enrichment_json TEXT');
+    if (!columns.has('enrichment_updated_at')) db.exec('ALTER TABLE leads ADD COLUMN enrichment_updated_at TEXT');
 
     const schemaVersion = db.prepare('PRAGMA user_version').get().user_version;
     if (schemaVersion < DEDUPE_SCHEMA_VERSION) {
@@ -134,9 +147,9 @@ migrateDedupeSchema();
 const insertLead = db.prepare(
   `INSERT INTO leads (
      lead_id, source, raw_text, external_id, created_at, raw_text_key, dedupe_canonical,
-     extraction_state, extraction_updated_at
+     extraction_state, extraction_updated_at, enrichment_state, enrichment_updated_at
    )
-   VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?)
+   VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, 'pending', ?)
    ON CONFLICT(raw_text_key) WHERE dedupe_canonical = 1 DO NOTHING`
 );
 const findCanonicalLead = db.prepare(
@@ -147,6 +160,10 @@ const storeExtraction = db.prepare(`
   UPDATE leads
   SET extraction_state = ?, extracted_json = ?, extraction_error_code = ?,
       extraction_error = ?, extraction_error_at = ?, extraction_updated_at = ?
+  WHERE lead_id = ?
+`);
+const storeEnrichment = db.prepare(`
+  UPDATE leads SET enrichment_state = ?, enrichment_json = ?, enrichment_updated_at = ?
   WHERE lead_id = ?
 `);
 
@@ -160,6 +177,7 @@ const EXTRACTION_SYSTEM_INSTRUCTION = [
 let providerQueue = Promise.resolve();
 let lastProviderCallAt = 0;
 let testProviderCallCount = 0;
+let testEnrichmentRunCount = 0;
 
 class ExtractionError extends Error {
   constructor(code, message, retryable = false, invalidOutput = false) {
@@ -168,6 +186,260 @@ class ExtractionError extends Error {
     this.retryable = retryable;
     this.invalidOutput = invalidOutput;
   }
+}
+
+class EnrichmentError extends Error {
+  constructor(code, message, statusCode = null) {
+    super(message);
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+const FREE_EMAIL_DOMAINS = new Set([
+  'gmail.com', 'googlemail.com', 'outlook.com', 'outlook.co.uk', 'hotmail.com',
+  'hotmail.co.uk', 'live.com', 'live.co.uk', 'msn.com', 'yahoo.com',
+  'yahoo.co.uk', 'icloud.com', 'me.com', 'aol.com', 'proton.me', 'protonmail.com',
+]);
+const IPV4_NON_PUBLIC_CIDRS = [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+  ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
+].map(([network, prefix]) => [network.split('.').reduce((value, part) => (value << 8n) | BigInt(part), 0n), prefix]);
+
+function ipv4Number(address) {
+  return address.split('.').reduce((value, part) => (value << 8n) | BigInt(part), 0n);
+}
+
+function ipv6Number(address) {
+  let value = address.toLowerCase();
+  if (value.includes('.')) {
+    const lastColon = value.lastIndexOf(':');
+    const v4 = ipv4Number(value.slice(lastColon + 1));
+    value = `${value.slice(0, lastColon + 1)}${(v4 >> 16n).toString(16)}:${(v4 & 0xffffn).toString(16)}`;
+  }
+  const halves = value.split('::');
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves[1] ? halves[1].split(':') : [];
+  const words = halves.length === 2 ? [...left, ...Array(8 - left.length - right.length).fill('0'), ...right] : left;
+  return words.reduce((total, word) => (total << 16n) | BigInt(`0x${word || '0'}`), 0n);
+}
+
+function inCidr(value, network, prefix, width) {
+  const shift = BigInt(width - prefix);
+  return (value >> shift) === (network >> shift);
+}
+
+function isPublicAddress(address) {
+  const family = isIP(address);
+  if (family === 4) {
+    const value = ipv4Number(address);
+    return !IPV4_NON_PUBLIC_CIDRS.some(([network, prefix]) => inCidr(value, network, prefix, 32));
+  }
+  if (family === 6) {
+    const value = ipv6Number(address);
+    const globalUnicast = inCidr(value, 0x20000000000000000000000000000000n, 3, 128);
+    const excluded = [
+      [0x20010db8000000000000000000000000n, 32], // documentation
+      [0x20010000000000000000000000000000n, 23], // IETF protocol assignments
+      [0x20020000000000000000000000000000n, 16], // 6to4 relay/tunnel space
+      [0x3fff0000000000000000000000000000n, 20], // documentation
+    ].some(([network, prefix]) => inCidr(value, network, prefix, 128));
+    return globalUnicast && !excluded;
+  }
+  return false;
+}
+
+function emailDomain(email) {
+  if (typeof email !== 'string') return null;
+  const at = email.lastIndexOf('@');
+  return at > 0 ? email.slice(at + 1).toLowerCase().replace(/\.$/, '') : null;
+}
+
+function withDnsTimeout(query) {
+  const resolver = new Resolver();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { resolver.cancel(); } catch { /* query may have completed */ }
+      reject(new EnrichmentError('DNS_TIMEOUT', 'The DNS lookup timed out.'));
+    }, DNS_TIMEOUT_MS);
+    Promise.resolve().then(() => query(resolver)).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+function mapDnsError(error, check) {
+  if (error instanceof EnrichmentError) return error;
+  if (error?.code === 'ENODATA' || error?.code === 'ENOTFOUND') {
+    return new EnrichmentError(check === 'mx' ? 'NO_USABLE_MX' : 'NO_PUBLIC_ADDRESS', check === 'mx' ? 'The email domain has no usable MX record.' : 'The website domain has no address records.');
+  }
+  return new EnrichmentError('DNS_LOOKUP_FAILED', 'The DNS lookup failed.');
+}
+
+async function checkMx(domain) {
+  if (ENRICHMENT_TEST_MODE === 'timeout-mx') throw new EnrichmentError('DNS_TIMEOUT', 'The DNS lookup timed out.');
+  let records;
+  try { records = await withDnsTimeout((resolver) => resolver.resolveMx(domain)); }
+  catch (error) {
+    if (error?.code === 'ENODATA' || error?.code === 'ENOTFOUND') return { domain_valid: false, emptyMx: true };
+    throw mapDnsError(error, 'mx');
+  }
+  const hasUsableMx = records.some((record) => record.exchange && record.exchange !== '.' && Number.isFinite(record.priority));
+  return { domain_valid: hasUsableMx, emptyMx: !hasUsableMx };
+}
+
+async function resolveWebsiteAddress(domain) {
+  const results = await withDnsTimeout(async (resolver) => Promise.allSettled([
+    resolver.resolve4(domain),
+    resolver.resolve6(domain),
+  ]));
+  const addresses = results.flatMap((result) => result.status === 'fulfilled'
+    ? result.value.map((address) => ({ address, family: isIP(address) })) : []);
+  if (!addresses.length) {
+    const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
+    if (errors.length && errors.every((error) => ['ENODATA', 'ENOTFOUND'].includes(error?.code))) {
+      throw new EnrichmentError('NO_PUBLIC_ADDRESS', 'The website domain has no address records.');
+    }
+    const firstFailure = errors.find((error) => !['ENODATA', 'ENOTFOUND'].includes(error?.code));
+    throw mapDnsError(firstFailure || errors[0] || new Error(), 'website');
+  }
+  if (addresses.some(({ address }) => !isPublicAddress(address))) {
+    throw new EnrichmentError('UNSAFE_DESTINATION', 'The website domain resolves to a non-public address.');
+  }
+  return addresses[0];
+}
+
+function parsePageTitle(body) {
+  const match = body.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i);
+  if (!match) return null;
+  const title = match[1].replace(/<[^>]*>/g, ' ').replace(/&amp;/gi, '&').replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'").replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/\s+/g, ' ').trim();
+  return title ? title.slice(0, 500) : null;
+}
+
+function requestWebsite(domain, destination) {
+  if (ENRICHMENT_TEST_MODE === 'timeout-website') {
+    return new Promise((resolve, reject) => setTimeout(() => reject(new EnrichmentError('WEBSITE_TIMEOUT', 'The website request timed out.')), WEBSITE_TIMEOUT_MS));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let statusCode = null;
+    let bytes = 0;
+    const chunks = [];
+    const finishError = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const req = https.request({
+      protocol: 'https:', hostname: domain, port: 443, path: '/', method: 'GET',
+      servername: domain, rejectUnauthorized: true,
+      headers: { 'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1', 'Accept-Encoding': 'identity', 'User-Agent': 'ChiSquareX-Lead-Enrichment/1.0' },
+      lookup: (_hostname, options, callback) => {
+        if (options?.all) callback(null, [destination]);
+        else callback(null, destination.address, destination.family);
+      },
+    }, (response) => {
+      statusCode = response.statusCode || null;
+      const contentLength = Number(response.headers['content-length']);
+      if (Number.isFinite(contentLength) && contentLength > WEBSITE_MAX_BYTES) {
+        response.destroy();
+        finishError(new EnrichmentError('WEBSITE_RESPONSE_TOO_LARGE', 'The website response exceeded the size limit.', statusCode));
+        return;
+      }
+      response.on('data', (chunk) => {
+        bytes += chunk.length;
+        if (bytes > WEBSITE_MAX_BYTES) {
+          response.destroy();
+          finishError(new EnrichmentError('WEBSITE_RESPONSE_TOO_LARGE', 'The website response exceeded the size limit.', statusCode));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('error', (error) => finishError(error instanceof EnrichmentError ? error : new EnrichmentError('WEBSITE_REQUEST_FAILED', 'The website response could not be read.', statusCode)));
+      response.on('end', () => {
+        if (settled) return;
+        settled = true;
+        const contentType = String(response.headers['content-type'] || '').toLowerCase();
+        const body = Buffer.concat(chunks).toString('utf8');
+        resolve({
+          website_live: statusCode >= 200 && statusCode < 400,
+          website_status_code: statusCode,
+          website_title: contentType.includes('html') ? parsePageTitle(body) : null,
+        });
+      });
+    });
+    const timer = setTimeout(() => req.destroy(new EnrichmentError('WEBSITE_TIMEOUT', 'The website request timed out.', statusCode)), WEBSITE_TIMEOUT_MS);
+    req.on('error', (error) => {
+      clearTimeout(timer);
+      if (settled) return;
+      const known = error instanceof EnrichmentError ? error : new EnrichmentError(
+        error?.code === 'CERT_HAS_EXPIRED' || error?.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ? 'WEBSITE_TLS_ERROR' : 'WEBSITE_REQUEST_FAILED',
+        error?.code === 'CERT_HAS_EXPIRED' || error?.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ? 'The website TLS certificate could not be verified.' : 'The website request failed.',
+        statusCode
+      );
+      finishError(known);
+    });
+    req.on('close', () => clearTimeout(timer));
+    req.end();
+  });
+}
+
+async function enrichExtractedLead(extracted) {
+  if (process.env.NODE_ENV === 'test') testEnrichmentRunCount += 1;
+  const result = {
+    domain_valid: null,
+    is_free_email: null,
+    website_live: null,
+    website_status_code: null,
+    website_title: null,
+    enrichment_errors: [],
+    enrichment_skipped: [],
+  };
+  const emailDomainValue = emailDomain(extracted.email);
+  if (!emailDomainValue) {
+    result.enrichment_skipped.push({ check: 'mx', code: 'MISSING_EMAIL_DOMAIN', reason: 'No extracted email domain was available.' });
+  } else {
+    result.is_free_email = FREE_EMAIL_DOMAINS.has(emailDomainValue);
+    try {
+      if (ENRICHMENT_TEST_MODE === 'timeout-website') {
+        result.domain_valid = true;
+      } else {
+        const mx = await checkMx(emailDomainValue);
+        result.domain_valid = mx.domain_valid;
+        if (mx.emptyMx) result.enrichment_errors.push({ check: 'mx', kind: 'negative_result', code: 'NO_USABLE_MX', message: 'The email domain has no usable MX record.' });
+      }
+    } catch (error) {
+      result.enrichment_errors.push({ check: 'mx', kind: 'network', code: error.code || 'DNS_LOOKUP_FAILED', message: error.message, at: new Date().toISOString() });
+    }
+  }
+
+  const companyDomain = typeof extracted.company_domain === 'string' ? extracted.company_domain.toLowerCase().replace(/\.$/, '') : null;
+  let websiteDomain = companyDomain;
+  if (!websiteDomain && emailDomainValue && result.is_free_email === false) websiteDomain = emailDomainValue;
+  if (!websiteDomain) {
+    result.enrichment_skipped.push({
+      check: 'website',
+      code: emailDomainValue && result.is_free_email ? 'FREE_EMAIL_DOMAIN_NOT_USED' : 'MISSING_WEBSITE_DOMAIN',
+      reason: emailDomainValue && result.is_free_email ? 'A free email provider domain is not used as the company website.' : 'No extracted company domain or non-free email domain was available.',
+    });
+  } else {
+    try {
+      const destination = await resolveWebsiteAddress(websiteDomain);
+      Object.assign(result, await requestWebsite(websiteDomain, destination));
+    } catch (error) {
+      result.website_status_code = error.statusCode || null;
+      result.website_live = error.statusCode && error.statusCode >= 200 && error.statusCode < 400 ? true : null;
+      result.enrichment_errors.push({ check: 'website', kind: 'network', code: error.code || 'WEBSITE_REQUEST_FAILED', message: error.message, at: new Date().toISOString() });
+    }
+  }
+  return result;
 }
 
 function validateExtraction(value, rawText) {
@@ -223,6 +495,38 @@ function validateExtraction(value, rawText) {
 }
 
 function testFixture(rawText) {
+  if (rawText.includes('M4_REDIRECT')) {
+    return {
+      contact_name: null, email: 'm4-check@google.com', company_name: 'Google', company_domain: 'google.com', budget: null,
+      intent: 'UNKNOWN', urgency: 'LOW', summary: 'The sender requests follow-up.', confidence_score: 0.8,
+    };
+  }
+  if (rawText.includes('M4_UNSAFE')) {
+    return {
+      contact_name: null, email: 'm4-check@127.0.0.1.nip.io', company_name: 'Local Test Host',
+      company_domain: '127.0.0.1.nip.io', budget: null, intent: 'UNKNOWN', urgency: 'LOW',
+      summary: 'The sender requests follow-up.', confidence_score: 0.8,
+    };
+  }
+  if (rawText.includes('M4_LIVE_DOMAIN')) {
+    return {
+      contact_name: null, email: 'm4-check@openai.com', company_name: 'OpenAI', company_domain: 'openai.com', budget: null,
+      intent: 'SALES', urgency: 'MEDIUM', summary: 'The sender asks to discuss a business service.', confidence_score: 0.9,
+    };
+  }
+  if (rawText.includes('M4_GMAIL')) {
+    return {
+      contact_name: null, email: 'm4-check@gmail.com', company_name: null, company_domain: null, budget: null,
+      intent: 'UNKNOWN', urgency: 'LOW', summary: 'The sender asks for follow-up.', confidence_score: 0.8,
+    };
+  }
+  if (rawText.includes('M4_NONEXISTENT')) {
+    return {
+      contact_name: null, email: 'm4-check@csx-no-such-domain.invalid', company_name: 'CSX No Such Domain',
+      company_domain: 'csx-no-such-domain.invalid', budget: null, intent: 'UNKNOWN', urgency: 'LOW',
+      summary: 'The sender asks for follow-up.', confidence_score: 0.8,
+    };
+  }
   if (rawText.includes('M3_FIXTURE')) {
     return {
       contact_name: 'Rohan Mehta', email: 'rohan@acme-logistics.example',
@@ -333,20 +637,52 @@ async function extractWithRetry(rawText) {
 async function intakeLead(input) {
   const record = persistLead(input);
   if (record.duplicate) return record;
+  let extracted;
   try {
-    const extracted = await extractWithRetry(record.raw_text);
-    storeExtraction.run('complete', JSON.stringify(extracted), null, null, null, new Date().toISOString(), record.lead_id);
+    extracted = await extractWithRetry(record.raw_text);
   } catch (error) {
     const safeError = error instanceof ExtractionError ? error : new ExtractionError('EXTRACTION_FAILED', 'The lead could not be extracted.');
     const failedAt = new Date().toISOString();
     storeExtraction.run('failed', null, safeError.code, safeError.message, failedAt, failedAt, record.lead_id);
+    const skipped = {
+      domain_valid: null, is_free_email: null, website_live: null,
+      website_status_code: null, website_title: null, enrichment_errors: [],
+      enrichment_skipped: [{ check: 'all', code: 'EXTRACTION_FAILED', reason: 'Enrichment requires a successful extraction.' }],
+    };
+    storeEnrichment.run('skipped', JSON.stringify(skipped), failedAt, record.lead_id);
+    return { ...findLeadById.get(record.lead_id), duplicate: false };
   }
+
+  storeExtraction.run('complete', JSON.stringify(extracted), null, null, null, new Date().toISOString(), record.lead_id);
+  let enrichment;
+  try {
+    enrichment = await enrichExtractedLead(extracted);
+  } catch {
+    const failedAt = new Date().toISOString();
+    enrichment = {
+      domain_valid: null, is_free_email: null, website_live: null,
+      website_status_code: null, website_title: null,
+      enrichment_errors: [
+        { check: 'mx', kind: 'network', code: 'ENRICHMENT_FAILED', message: 'The MX check could not be completed.', at: failedAt },
+        { check: 'website', kind: 'network', code: 'ENRICHMENT_FAILED', message: 'The website check could not be completed.', at: failedAt },
+      ],
+      enrichment_skipped: [],
+    };
+  }
+  const enrichmentState = enrichment.enrichment_errors.some((item) => item.kind === 'network') ? 'partial' : 'complete';
+  storeEnrichment.run(enrichmentState, JSON.stringify(enrichment), new Date().toISOString(), record.lead_id);
   return { ...findLeadById.get(record.lead_id), duplicate: false };
 }
 
 function publicLead(record) {
   let extracted = null;
   try { extracted = record.extracted_json ? JSON.parse(record.extracted_json) : null; } catch { /* corrupted historical extraction remains unreadable but does not hide the lead */ }
+  let enrichment = null;
+  try { enrichment = record.enrichment_json ? JSON.parse(record.enrichment_json) : null; } catch { /* keep the historical lead readable if enrichment JSON is damaged */ }
+  enrichment ||= {
+    domain_valid: null, is_free_email: null, website_live: null,
+    website_status_code: null, website_title: null, enrichment_errors: [], enrichment_skipped: [],
+  };
   return {
     lead_id: record.lead_id,
     source: record.source,
@@ -360,6 +696,9 @@ function publicLead(record) {
       at: record.extraction_error_at,
     } : null,
     extraction_updated_at: record.extraction_updated_at,
+    enrichment_state: record.enrichment_state || 'not_started',
+    enrichment_updated_at: record.enrichment_updated_at || null,
+    ...enrichment,
   };
 }
 
@@ -434,7 +773,8 @@ function persistLead(input) {
     created_at: new Date().toISOString(),
   };
   const result = insertLead.run(
-    record.lead_id, record.source, record.raw_text, record.external_id, record.created_at, rawTextKey
+    record.lead_id, record.source, record.raw_text, record.external_id, record.created_at,
+    rawTextKey, record.created_at, record.created_at
   );
   if (result.changes === 1) return { ...findLeadById.get(record.lead_id), duplicate: false };
 
@@ -589,16 +929,8 @@ const server = http.createServer(async (req, res) => {
           const record = await intakeLead(payload);
           results.push({
             line: csvRow.line,
+            ...publicLead(record),
             status: record.duplicate ? 'duplicate' : 'saved',
-            lead_id: record.lead_id,
-            duplicate: record.duplicate,
-            extraction_state: record.extraction_state,
-            extracted: record.extracted_json ? JSON.parse(record.extracted_json) : null,
-            extraction_error: record.extraction_error_code ? {
-              code: record.extraction_error_code,
-              message: record.extraction_error,
-              at: record.extraction_error_at,
-            } : null,
           });
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
@@ -621,7 +953,10 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (process.env.NODE_ENV === 'test' && req.method === 'GET' && pathname === '/__test/provider-calls') {
-    return sendJson(res, 200, { provider_call_count: testProviderCallCount });
+    return sendJson(res, 200, {
+      provider_call_count: testProviderCallCount,
+      enrichment_run_count: testEnrichmentRunCount,
+    });
   }
   if (req.method === 'GET' && serveStatic(res, pathname)) return;
   fail(res, 404, 'NOT_FOUND', 'Route not found.');

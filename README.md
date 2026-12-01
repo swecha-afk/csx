@@ -1,6 +1,6 @@
 # ChiSquareX lead intake
 
-Milestones 1–3 provide raw lead intake, durable persistence, cross-channel deduplication, and structured LLM extraction through a public API, a single-lead form, and sequential CSV upload. Enrichment, routing, review actions, outbound delivery, and deployment are later milestones.
+Milestones 1–4 provide raw lead intake, durable persistence, cross-channel deduplication, structured LLM extraction, and live email-domain and website enrichment through a public API, a single-lead form, and sequential CSV upload. Routing, review actions, outbound delivery, and deployment are later milestones.
 
 ## Requirements
 
@@ -25,6 +25,12 @@ node server.js
 ```
 
 Optional server settings are `GEMINI_MODEL`, `GEMINI_TIMEOUT_MS` (default 15000, maximum 60000), and `GEMINI_MIN_INTERVAL_MS` (default 4000, maximum 60000). The provider queue paces calls across the form, CSV, and API. A new lead is returned with `extraction_state` set to `complete` or `failed`; a provider failure does not undo the saved raw lead. A duplicate returns the same lead ID and its current stored extraction state without another provider call. Historical rows migrate as `not_started` and are not sent to Gemini automatically.
+
+## Email and website enrichment
+
+After successful extraction, the backend queries MX records for the extracted email domain and makes one HTTPS GET to the company website. It prefers `company_domain`; if absent, it uses the email domain only when that domain is not a known free-email provider. It never derives a domain from the company name. Website requests have no redirects, use a verified TLS connection pinned to a previously checked public IP, time out after 6 seconds by default, and read at most 512 KiB. The timeout and cap are configurable with `DNS_TIMEOUT_MS`, `WEBSITE_TIMEOUT_MS`, and `WEBSITE_MAX_BYTES`.
+
+The response includes `domain_valid`, `is_free_email`, `website_live`, `website_status_code`, `website_title`, `enrichment_errors`, `enrichment_skipped`, `enrichment_state`, and `enrichment_updated_at`. `domain_valid` is `false` when there is no usable MX record and `null` when no email domain was available or the lookup failed. A usable MX record confirms the domain's mail configuration only; it does not verify an individual mailbox. Website results are independent: skipped checks appear in `enrichment_skipped`, while network failures appear in `enrichment_errors`. A negative MX result is marked with `kind: negative_result`; DNS and HTTPS failures use `kind: network`. Enrichment failures preserve the lead and extraction. Existing records migrate as `not_started` and are not automatically looked up.
 
 ## Public ingest API
 
@@ -52,7 +58,7 @@ curl.exe -s -X POST http://localhost:3000/api/ingest -H "Content-Type: applicati
 
 Try another unique message without an email or budget and confirm those values are `null` and both names appear in `extracted.missing_fields`. Repeat either exact message to confirm a `200` duplicate includes the same ID and extraction state. The CSV page shows each row's save/duplicate result and extraction outcome.
 
-The test-only simulator is available only when starting the server with `NODE_ENV=test`; it accepts `CSX_LLM_TEST_MODE=success`, `malformed`, `timeout`, `rate-limit`, `slow`, or `selective-malformed`. Do not use these settings in a production process. For example:
+The test-only simulators are available only when starting the server with `NODE_ENV=test`. `CSX_LLM_TEST_MODE` accepts `success`, `malformed`, `timeout`, `rate-limit`, `slow`, or `selective-malformed`; `CSX_ENRICHMENT_TEST_MODE` accepts `timeout-mx` or `timeout-website`. Do not use these settings in a production process. For example:
 
 ```powershell
 $env:NODE_ENV = "test"
