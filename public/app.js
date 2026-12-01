@@ -48,6 +48,16 @@ function showResult(element, message, kind = '') {
   element.textContent = message;
 }
 
+function extractionLabel(body) {
+  if (body.extraction_state === 'complete') return 'Extraction complete.';
+  if (body.extraction_state === 'pending') return 'Extraction pending.';
+  if (body.extraction_state === 'failed') {
+    const reason = body.extraction_error?.message || 'The lead was saved, but extraction failed.';
+    return `Extraction failed (${body.extraction_error?.code || 'ERROR'}): ${reason}`;
+  }
+  return `Extraction state: ${body.extraction_state || 'not started'}.`;
+}
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const button = form.querySelector('button[type="submit"]');
@@ -63,8 +73,8 @@ form.addEventListener('submit', async (event) => {
     if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status}).`);
     showResult(
       singleResult,
-      body.duplicate ? `Existing lead ${body.lead_id}` : `Saved lead ${body.lead_id}`,
-      'success'
+      `${body.duplicate ? 'Existing lead' : 'Saved lead'} ${body.lead_id}. ${extractionLabel(body)}`,
+      body.extraction_state === 'failed' ? 'error' : 'success'
     );
   } catch (error) {
     showResult(singleResult, error.message || 'Could not save this lead.', 'error');
@@ -103,7 +113,7 @@ uploadButton.addEventListener('click', async () => {
       status.textContent = row.status === 'duplicate' ? 'Duplicate' : row.status === 'saved' ? 'Saved' : 'Error';
       const detail = document.createElement('td');
       detail.textContent = row.lead_id
-        ? (row.duplicate ? `Existing lead ${row.lead_id}` : row.lead_id)
+        ? `${row.duplicate ? 'Existing lead' : 'Lead'} ${row.lead_id}. ${extractionLabel(row)}`
         : row.error?.message || 'Not recoverable';
       tr.append(line, status, detail);
       resultsBody.append(tr);
