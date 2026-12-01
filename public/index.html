@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Save messy inbound leads for later triage.">
+  <title>ChiSquareX | Lead intake</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="page-header">
+      <p class="eyebrow">CHISQUAREX · INTAKE</p>
+      <h1>Lead intake</h1>
+      <p class="intro">Save an individual inquiry or import a CSV. Processing and qualification will be added in a later milestone.</p>
+    </header>
+
+    <section class="panel" aria-labelledby="single-heading">
+      <div class="section-heading">
+        <div><p class="eyebrow">ONE LEAD</p><h2 id="single-heading">Capture an inquiry</h2></div>
+        <span class="step-label">01</span>
+      </div>
+      <div class="presets" aria-label="Sample lead presets">
+        <button class="preset" type="button" data-preset="freight">FreightPulse intro</button>
+        <button class="preset" type="button" data-preset="robotics">Northstar workflow</button>
+        <button class="preset" type="button" data-preset="support">Billing support</button>
+      </div>
+      <form id="lead-form">
+        <label for="source">Source</label>
+        <select id="source" name="source" required>
+          <option value="email">Email</option><option value="form">Form</option><option value="dm">DM</option><option value="transcript">Transcript</option>
+        </select>
+        <label for="raw-text">Original message</label>
+        <textarea id="raw-text" name="raw_text" rows="7" maxlength="100000" placeholder="Paste the full inquiry as received…" required></textarea>
+        <div class="form-footer"><span class="hint">Original text is saved as entered.</span><button class="primary" type="submit">Save lead <span aria-hidden="true">→</span></button></div>
+      </form>
+      <div id="single-result" class="result" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="bulk-heading">
+      <div class="section-heading">
+        <div><p class="eyebrow">BATCH INTAKE</p><h2 id="bulk-heading">Import a CSV</h2></div>
+        <span class="step-label">02</span>
+      </div>
+      <p class="section-copy">Include <code>source</code> and <code>raw_text</code> columns. <code>external_id</code> is optional. Up to 2 MB and 500 rows.</p>
+      <label class="file-picker" for="csv-file"><span class="file-icon" aria-hidden="true">↑</span><span><strong>Choose a CSV file</strong><small id="file-name">Quoted commas and multiline text are supported.</small></span><input id="csv-file" type="file" accept=".csv,text/csv"></label>
+      <button id="upload-csv" class="secondary" type="button" disabled>Save CSV rows</button>
+      <div id="bulk-summary" class="result" role="status" aria-live="polite"></div>
+      <div class="table-wrap"><table id="bulk-results" hidden><thead><tr><th>CSV line</th><th>Result</th><th>Lead ID / error</th></tr></thead><tbody></tbody></table></div>
+    </section>
+
+    <footer>Saved leads are stored locally by the backend database and survive restarts.</footer>
+  </main>
+</body>
+</html>

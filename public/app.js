@@ -1,0 +1,92 @@
+const presets = {
+  freight: { source: 'email', text: "Hi! We run a 40-person logistics startup called FreightPulse. Our ops team is drowning in manual WhatsApp orders. Can we hop on a call this week? Neha, neha@freightpulse.com" },
+  robotics: { source: 'email', text: "Hi, I'm Aarav from Northstar Robotics (northstar.ai). Need a custom workflow integration by next month, budget $12k. Reach me at aarav@northstar.ai." },
+  support: { source: 'dm', text: "Looking for help with a billing bug on our account. No email attached." },
+};
+
+const form = document.querySelector('#lead-form');
+const sourceInput = document.querySelector('#source');
+const rawText = document.querySelector('#raw-text');
+const singleResult = document.querySelector('#single-result');
+const fileInput = document.querySelector('#csv-file');
+const fileName = document.querySelector('#file-name');
+const uploadButton = document.querySelector('#upload-csv');
+const bulkSummary = document.querySelector('#bulk-summary');
+const resultsTable = document.querySelector('#bulk-results');
+const resultsBody = resultsTable.querySelector('tbody');
+
+document.querySelectorAll('[data-preset]').forEach((button) => {
+  button.addEventListener('click', () => {
+    const preset = presets[button.dataset.preset];
+    sourceInput.value = preset.source;
+    rawText.value = preset.text;
+    rawText.focus();
+  });
+});
+
+function showResult(element, message, kind = '') {
+  element.className = `result ${kind}`.trim();
+  element.textContent = message;
+}
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  showResult(singleResult, 'Saving lead…');
+  try {
+    const response = await fetch('/api/ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: sourceInput.value, raw_text: rawText.value }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status}).`);
+    showResult(singleResult, `Saved lead ${body.lead_id}`, 'success');
+  } catch (error) {
+    showResult(singleResult, error.message || 'Could not save this lead.', 'error');
+  } finally {
+    button.disabled = false;
+  }
+});
+
+fileInput.addEventListener('change', () => {
+  const file = fileInput.files?.[0];
+  fileName.textContent = file ? `${file.name} · ${(file.size / 1024).toFixed(1)} KB` : 'Quoted commas and multiline text are supported.';
+  uploadButton.disabled = !file;
+  bulkSummary.textContent = '';
+});
+
+uploadButton.addEventListener('click', async () => {
+  const file = fileInput.files?.[0];
+  if (!file) return;
+  uploadButton.disabled = true;
+  showResult(bulkSummary, 'Reading and saving rows sequentially…');
+  resultsBody.replaceChildren();
+  resultsTable.hidden = true;
+  try {
+    if (file.size > 2 * 1024 * 1024) throw new Error('CSV must be 2 MB or smaller.');
+    const response = await fetch('/api/bulk-ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/csv; charset=utf-8' },
+      body: await file.text(),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status}).`);
+    for (const row of body.results) {
+      const tr = document.createElement('tr');
+      const line = document.createElement('td'); line.textContent = String(row.line);
+      const status = document.createElement('td'); status.textContent = row.status === 'saved' ? 'Saved' : 'Error';
+      const detail = document.createElement('td'); detail.textContent = row.lead_id || row.error?.message || 'Not recoverable';
+      tr.append(line, status, detail);
+      resultsBody.append(tr);
+    }
+    resultsTable.hidden = false;
+    const recovery = body.recovery ? ` ${body.recovery}` : '';
+    showResult(bulkSummary, `${body.saved_count} saved · ${body.error_count} error(s).${recovery}`, body.error_count ? 'error' : 'success');
+  } catch (error) {
+    showResult(bulkSummary, error.message || 'Could not import this CSV.', 'error');
+  } finally {
+    uploadButton.disabled = !fileInput.files?.length;
+  }
+});
