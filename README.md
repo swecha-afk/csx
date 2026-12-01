@@ -1,6 +1,6 @@
 # ChiSquareX lead intake
 
-Milestone 1 provides raw lead intake and durable persistence through a public API, a single-lead form, and sequential CSV upload. Extraction, enrichment, routing, deduplication, review actions, outbound delivery, and deployment are later milestones.
+Milestones 1–2 provide raw lead intake, durable persistence, and cross-channel deduplication through a public API, a single-lead form, and sequential CSV upload. Extraction, enrichment, routing, review actions, outbound delivery, and deployment are later milestones.
 
 ## Requirements
 
@@ -21,8 +21,10 @@ Open http://localhost:3000. The SQLite database is created at `data/leads.sqlite
 curl.exe -i -X POST http://localhost:3000/api/ingest -H "Content-Type: application/json" -d '{"source":"email","raw_text":"Hi, I would like to discuss a partnership."}'
 ```
 
-Successful requests return `201 Created` with `lead_id`, `source`, and `created_at`. Allowed sources: `email`, `form`, `dm`, `transcript`. The endpoint has no login or session requirement. Optional `external_id` is stored as supplied; deduplication is not implemented in this milestone.
+New messages return `201 Created` with `lead_id`, `source`, `duplicate: false`, and `created_at`. A duplicate returns `200 OK` with the existing `lead_id` and `duplicate: true`. Allowed sources: `email`, `form`, `dm`, `transcript`. The endpoint has no login or session requirement. Optional `external_id` is stored on new records and does not affect duplicate matching.
+
+Deduplication matches `raw_text` after normalizing CRLF/CR line endings to LF and trimming surrounding whitespace. It is cross-channel and ignores `source` and `external_id`; the original submitted text is retained. SQLite enforces a unique canonical normalized-text key. Existing duplicate rows are preserved, and the oldest row by `created_at` (then SQLite row order for ties) is used for future matches.
 
 ## CSV
 
-Upload a UTF-8 `.csv` file with `source,raw_text` headers and optional `external_id`. Quoted commas and newlines are supported. Limits: 2 MiB and 500 data rows. Rows are saved sequentially. Validation errors are returned per row; if malformed quoting makes later boundaries ambiguous, complete earlier records are processed and later content is reported as unrecoverable.
+Upload a UTF-8 `.csv` file with `source,raw_text` headers and optional `external_id`. Quoted commas and newlines are supported. Limits: 2 MiB and 500 data rows. Rows are saved sequentially. Results identify saved, duplicate, and invalid rows; validation errors remain isolated per row. If malformed quoting makes later boundaries ambiguous, complete earlier records are processed and later content is reported as unrecoverable.

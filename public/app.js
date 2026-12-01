@@ -14,6 +14,25 @@ const uploadButton = document.querySelector('#upload-csv');
 const bulkSummary = document.querySelector('#bulk-summary');
 const resultsTable = document.querySelector('#bulk-results');
 const resultsBody = resultsTable.querySelector('tbody');
+const webhookEndpoint = `${window.location.origin}/api/ingest`;
+const webhookUrl = document.querySelector('#webhook-url');
+const webhookCommand = document.querySelector('#webhook-command');
+const copyWebhookButton = document.querySelector('#copy-webhook-command');
+const copyStatus = document.querySelector('#copy-status');
+
+webhookUrl.textContent = webhookEndpoint;
+const powershellCommand = `curl.exe -i -X POST "${webhookEndpoint}" -H "Content-Type: application/json" --data-raw '{"source":"form","raw_text":"PowerShell webhook smoke test."}'`;
+webhookCommand.textContent = powershellCommand;
+copyWebhookButton.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(powershellCommand);
+    copyStatus.textContent = 'PowerShell command copied.';
+    copyStatus.className = 'copy-status success';
+  } catch {
+    copyStatus.textContent = 'Clipboard unavailable. Select and copy the command above.';
+    copyStatus.className = 'copy-status error';
+  }
+});
 
 document.querySelectorAll('[data-preset]').forEach((button) => {
   button.addEventListener('click', () => {
@@ -42,7 +61,11 @@ form.addEventListener('submit', async (event) => {
     });
     const body = await response.json();
     if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status}).`);
-    showResult(singleResult, `Saved lead ${body.lead_id}`, 'success');
+    showResult(
+      singleResult,
+      body.duplicate ? `Existing lead ${body.lead_id}` : `Saved lead ${body.lead_id}`,
+      'success'
+    );
   } catch (error) {
     showResult(singleResult, error.message || 'Could not save this lead.', 'error');
   } finally {
@@ -76,14 +99,22 @@ uploadButton.addEventListener('click', async () => {
     for (const row of body.results) {
       const tr = document.createElement('tr');
       const line = document.createElement('td'); line.textContent = String(row.line);
-      const status = document.createElement('td'); status.textContent = row.status === 'saved' ? 'Saved' : 'Error';
-      const detail = document.createElement('td'); detail.textContent = row.lead_id || row.error?.message || 'Not recoverable';
+      const status = document.createElement('td');
+      status.textContent = row.status === 'duplicate' ? 'Duplicate' : row.status === 'saved' ? 'Saved' : 'Error';
+      const detail = document.createElement('td');
+      detail.textContent = row.lead_id
+        ? (row.duplicate ? `Existing lead ${row.lead_id}` : row.lead_id)
+        : row.error?.message || 'Not recoverable';
       tr.append(line, status, detail);
       resultsBody.append(tr);
     }
     resultsTable.hidden = false;
     const recovery = body.recovery ? ` ${body.recovery}` : '';
-    showResult(bulkSummary, `${body.saved_count} saved · ${body.error_count} error(s).${recovery}`, body.error_count ? 'error' : 'success');
+    showResult(
+      bulkSummary,
+      `${body.saved_count} saved · ${body.duplicate_count || 0} duplicate · ${body.error_count} error(s).${recovery}`,
+      body.error_count ? 'error' : 'success'
+    );
   } catch (error) {
     showResult(bulkSummary, error.message || 'Could not import this CSV.', 'error');
   } finally {

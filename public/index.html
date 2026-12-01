@@ -38,6 +38,30 @@
       <div id="single-result" class="result" role="status" aria-live="polite"></div>
     </section>
 
+    <section class="panel webhook-panel" aria-labelledby="webhook-heading">
+      <div class="section-heading">
+        <div><p class="eyebrow">PUBLIC API</p><h2 id="webhook-heading">Inbound webhook</h2></div>
+        <span class="step-label">POST</span>
+      </div>
+      <p class="section-copy">External systems can send JSON to this endpoint without login or a browser session.</p>
+      <div class="endpoint-line"><span>Endpoint</span><code id="webhook-url"></code></div>
+      <div class="command-heading"><span>PowerShell example</span><button id="copy-webhook-command" class="copy-button" type="button">Copy command</button></div>
+      <pre class="command-block"><code id="webhook-command"></code></pre>
+      <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
+      <div class="response-example"><span>New message · 201 Created</span><pre><code>{
+  "lead_id": "&lt;generated-lead-id&gt;",
+  "source": "form",
+  "duplicate": false,
+  "created_at": "&lt;ISO-8601 timestamp&gt;"
+}</code></pre></div>
+      <div class="response-example duplicate-response"><span>Matching message · 200 OK</span><pre><code>{
+  "lead_id": "&lt;existing-lead-id&gt;",
+  "source": "email",
+  "duplicate": true,
+  "created_at": "&lt;ISO-8601 timestamp&gt;"
+}</code></pre></div>
+    </section>
+
     <section class="panel" aria-labelledby="bulk-heading">
       <div class="section-heading">
         <div><p class="eyebrow">BATCH INTAKE</p><h2 id="bulk-heading">Import a CSV</h2></div>

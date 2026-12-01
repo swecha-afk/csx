@@ -14,6 +14,7 @@ const MAX_RAW_TEXT_CHARS = 100_000;
 const MAX_CSV_BYTES = 2 * 1024 * 1024;
 const MAX_CSV_ROWS = 500;
 const SOURCES = new Set(['email', 'form', 'dm', 'transcript']);
+const DEDUPE_SCHEMA_VERSION = 2;
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 const db = new DatabaseSync(DB_PATH);
@@ -27,8 +28,62 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 `);
+
+function normalizeRawText(rawText) {
+  return rawText.replace(/\r\n?/g, '\n').trim();
+}
+
+function migrateDedupeSchema() {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = new Set(db.prepare('PRAGMA table_info(leads)').all().map((column) => column.name));
+    if (!columns.has('raw_text_key')) db.exec('ALTER TABLE leads ADD COLUMN raw_text_key TEXT');
+    if (!columns.has('dedupe_canonical')) {
+      db.exec('ALTER TABLE leads ADD COLUMN dedupe_canonical INTEGER NOT NULL DEFAULT 1');
+    }
+
+    const schemaVersion = db.prepare('PRAGMA user_version').get().user_version;
+    if (schemaVersion < DEDUPE_SCHEMA_VERSION) {
+      const rows = db.prepare(
+        'SELECT rowid, lead_id, raw_text FROM leads ORDER BY created_at ASC, rowid ASC'
+      ).all();
+      const seen = new Set();
+      const update = db.prepare(
+        'UPDATE leads SET raw_text_key = ?, dedupe_canonical = ? WHERE lead_id = ?'
+      );
+      for (const row of rows) {
+        const key = normalizeRawText(row.raw_text);
+        const canonical = seen.has(key) ? 0 : 1;
+        seen.add(key);
+        update.run(key, canonical, row.lead_id);
+      }
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS leads_raw_text_key_canonical_unique
+          ON leads(raw_text_key) WHERE dedupe_canonical = 1;
+        PRAGMA user_version = ${DEDUPE_SCHEMA_VERSION};
+      `);
+    } else {
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS leads_raw_text_key_canonical_unique
+          ON leads(raw_text_key) WHERE dedupe_canonical = 1;
+      `);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+migrateDedupeSchema();
+
 const insertLead = db.prepare(
-  'INSERT INTO leads (lead_id, source, raw_text, external_id, created_at) VALUES (?, ?, ?, ?, ?)'
+  `INSERT INTO leads (lead_id, source, raw_text, external_id, created_at, raw_text_key, dedupe_canonical)
+   VALUES (?, ?, ?, ?, ?, ?, 1)
+   ON CONFLICT(raw_text_key) WHERE dedupe_canonical = 1 DO NOTHING`
+);
+const findCanonicalLead = db.prepare(
+  'SELECT lead_id, source, raw_text, external_id, created_at FROM leads WHERE raw_text_key = ? AND dedupe_canonical = 1 ORDER BY created_at ASC, rowid ASC LIMIT 1'
 );
 
 class HttpError extends Error {
@@ -93,6 +148,7 @@ function validateLead(input) {
 
 function persistLead(input) {
   const lead = validateLead(input);
+  const rawTextKey = normalizeRawText(lead.raw_text);
   const record = {
     lead_id: randomUUID(),
     source: lead.source,
@@ -100,8 +156,14 @@ function persistLead(input) {
     external_id: lead.external_id,
     created_at: new Date().toISOString(),
   };
-  insertLead.run(record.lead_id, record.source, record.raw_text, record.external_id, record.created_at);
-  return record;
+  const result = insertLead.run(
+    record.lead_id, record.source, record.raw_text, record.external_id, record.created_at, rawTextKey
+  );
+  if (result.changes === 1) return { ...record, duplicate: false };
+
+  const existing = findCanonicalLead.get(rawTextKey);
+  if (!existing) throw new Error('Deduplication conflict occurred without a canonical lead.');
+  return { ...existing, duplicate: true };
 }
 
 function parseCsv(text) {
@@ -217,7 +279,12 @@ const server = http.createServer(async (req, res) => {
       try { payload = JSON.parse(body); }
       catch { throw new HttpError(400, 'MALFORMED_JSON', 'Request body must contain valid JSON.'); }
       const record = persistLead(payload);
-      sendJson(res, 201, { lead_id: record.lead_id, source: record.source, created_at: record.created_at });
+      sendJson(res, record.duplicate ? 200 : 201, {
+        lead_id: record.lead_id,
+        source: record.source,
+        created_at: record.created_at,
+        duplicate: record.duplicate,
+      });
     } catch (error) {
       if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
       console.error('Lead persistence failed:', error.message);
@@ -248,7 +315,12 @@ const server = http.createServer(async (req, res) => {
             throw new HttpError(400, 'CSV_COLUMN_COUNT', `Expected ${header.length} columns but found ${csvRow.values.length}.`);
           }
           const record = persistLead(payload);
-          results.push({ line: csvRow.line, status: 'saved', lead_id: record.lead_id });
+          results.push({
+            line: csvRow.line,
+            status: record.duplicate ? 'duplicate' : 'saved',
+            lead_id: record.lead_id,
+            duplicate: record.duplicate,
+          });
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
           results.push({ line: csvRow.line, status: 'error', error: { code: error.code, message: error.message } });
@@ -258,6 +330,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         results,
         saved_count: results.filter((item) => item.status === 'saved').length,
+        duplicate_count: results.filter((item) => item.status === 'duplicate').length,
         error_count: results.filter((item) => item.status === 'error').length,
         ...(parsed.error ? { recovery: 'Records parsed before the error were processed. Content after the ambiguous record boundary was not processed.' } : {}),
       });
@@ -272,6 +345,33 @@ const server = http.createServer(async (req, res) => {
   fail(res, 404, 'NOT_FOUND', 'Route not found.');
 });
 
+async function handleListenError(error) {
+  if (error.code === 'EADDRINUSE') {
+    let csxAlreadyRunning = false;
+    try {
+      const response = await fetch(`http://127.0.0.1:${PORT}/`, { signal: AbortSignal.timeout(1000) });
+      const page = await response.text();
+      csxAlreadyRunning = response.ok && page.includes('<title>ChiSquareX | Lead intake</title>');
+    } catch {
+      // The port may belong to another process or may not be reachable over loopback.
+    }
+
+    if (csxAlreadyRunning) {
+      console.log(`ChiSquareX is already running at http://localhost:${PORT}; the existing server was left unchanged.`);
+      db.close();
+      return;
+    }
+
+    console.error(`Cannot start ChiSquareX: port ${PORT} is already in use by another process.`);
+    console.error('Stop that process or set PORT to an unused port, for example in PowerShell: $env:PORT=3001; node server.js');
+  } else {
+    console.error(`Cannot start ChiSquareX: ${error.message}`);
+  }
+  db.close();
+  process.exitCode = 1;
+}
+
+server.on('error', (error) => { void handleListenError(error); });
 server.listen(PORT, '0.0.0.0', () => console.log(`CSX intake listening on http://localhost:${PORT}`));
 
 function shutdown() {
