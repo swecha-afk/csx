@@ -18,7 +18,7 @@ const MAX_CSV_BYTES = 2 * 1024 * 1024;
 const MAX_CSV_ROWS = 500;
 const SOURCES = new Set(['email', 'form', 'dm', 'transcript']);
 const DEDUPE_SCHEMA_VERSION = 2;
-const CURRENT_SCHEMA_VERSION = 4;
+const CURRENT_SCHEMA_VERSION = 5;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
 const GEMINI_TIMEOUT_MS = readPositiveInteger(process.env.GEMINI_TIMEOUT_MS, 15000, 60000);
@@ -28,6 +28,7 @@ const WEBSITE_TIMEOUT_MS = readPositiveInteger(process.env.WEBSITE_TIMEOUT_MS, 6
 const WEBSITE_MAX_BYTES = readPositiveInteger(process.env.WEBSITE_MAX_BYTES, 512 * 1024, 2 * 1024 * 1024);
 const LLM_TEST_MODE = process.env.NODE_ENV === 'test' ? (process.env.CSX_LLM_TEST_MODE || '') : '';
 const ENRICHMENT_TEST_MODE = process.env.NODE_ENV === 'test' ? (process.env.CSX_ENRICHMENT_TEST_MODE || '') : '';
+const ROUTING_TEST_MODE = process.env.NODE_ENV === 'test' ? (process.env.CSX_ROUTING_TEST_MODE || '') : '';
 const EXTRACTION_FIELDS = [
   'contact_name', 'email', 'company_name', 'company_domain', 'budget',
   'intent', 'urgency', 'summary', 'confidence_score',
@@ -81,7 +82,11 @@ db.exec(`
     extraction_updated_at TEXT,
     enrichment_state TEXT NOT NULL DEFAULT 'not_started',
     enrichment_json TEXT,
-    enrichment_updated_at TEXT
+    enrichment_updated_at TEXT,
+    routing_state TEXT NOT NULL DEFAULT 'not_started',
+    status TEXT,
+    routing_reason TEXT,
+    routed_at TEXT
   );
 `);
 
@@ -108,6 +113,15 @@ function migrateDedupeSchema() {
     if (!columns.has('enrichment_state')) db.exec("ALTER TABLE leads ADD COLUMN enrichment_state TEXT NOT NULL DEFAULT 'not_started'");
     if (!columns.has('enrichment_json')) db.exec('ALTER TABLE leads ADD COLUMN enrichment_json TEXT');
     if (!columns.has('enrichment_updated_at')) db.exec('ALTER TABLE leads ADD COLUMN enrichment_updated_at TEXT');
+    if (!columns.has('routing_state')) db.exec("ALTER TABLE leads ADD COLUMN routing_state TEXT NOT NULL DEFAULT 'not_started'");
+    if (!columns.has('status')) db.exec('ALTER TABLE leads ADD COLUMN status TEXT');
+    if (!columns.has('routing_reason')) db.exec('ALTER TABLE leads ADD COLUMN routing_reason TEXT');
+    if (!columns.has('routed_at')) db.exec('ALTER TABLE leads ADD COLUMN routed_at TEXT');
+    db.exec(`
+      UPDATE leads SET routing_state = 'pending'
+      WHERE routing_state = 'not_started'
+        AND (extraction_state = 'pending' OR enrichment_state = 'pending')
+    `);
 
     const schemaVersion = db.prepare('PRAGMA user_version').get().user_version;
     if (schemaVersion < DEDUPE_SCHEMA_VERSION) {
@@ -147,9 +161,10 @@ migrateDedupeSchema();
 const insertLead = db.prepare(
   `INSERT INTO leads (
      lead_id, source, raw_text, external_id, created_at, raw_text_key, dedupe_canonical,
-     extraction_state, extraction_updated_at, enrichment_state, enrichment_updated_at
+     extraction_state, extraction_updated_at, enrichment_state, enrichment_updated_at,
+     routing_state, status, routing_reason, routed_at
    )
-   VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, 'pending', ?)
+   VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, 'pending', ?, 'pending', NULL, NULL, NULL)
    ON CONFLICT(raw_text_key) WHERE dedupe_canonical = 1 DO NOTHING`
 );
 const findCanonicalLead = db.prepare(
@@ -164,6 +179,10 @@ const storeExtraction = db.prepare(`
 `);
 const storeEnrichment = db.prepare(`
   UPDATE leads SET enrichment_state = ?, enrichment_json = ?, enrichment_updated_at = ?
+  WHERE lead_id = ?
+`);
+const storeRouting = db.prepare(`
+  UPDATE leads SET routing_state = 'complete', status = ?, routing_reason = ?, routed_at = ?
   WHERE lead_id = ?
 `);
 
@@ -393,6 +412,8 @@ function requestWebsite(domain, destination) {
 
 async function enrichExtractedLead(extracted) {
   if (process.env.NODE_ENV === 'test') testEnrichmentRunCount += 1;
+  const fixedEnrichment = routingTestEnrichment(extracted);
+  if (fixedEnrichment) return fixedEnrichment;
   const result = {
     domain_valid: null,
     is_free_email: null,
@@ -440,6 +461,45 @@ async function enrichExtractedLead(extracted) {
     }
   }
   return result;
+}
+
+function routingTestEnrichment(extracted) {
+  if (ROUTING_TEST_MODE !== 'fixed') return null;
+  const emailDomainValue = emailDomain(extracted.email);
+  const base = {
+    domain_valid: true,
+    is_free_email: emailDomainValue ? FREE_EMAIL_DOMAINS.has(emailDomainValue) : null,
+    website_live: true,
+    website_status_code: 200,
+    website_title: 'Fixed routing test site',
+    enrichment_errors: [],
+    enrichment_skipped: [],
+  };
+  if (extracted.confidence_score === 0.74 || extracted.confidence_score === 0.75) {
+    return { ...base, website_live: null, website_status_code: null, website_title: null,
+      enrichment_errors: [{ check: 'website', kind: 'network', code: 'WEBSITE_TIMEOUT', message: 'The website request timed out.', at: new Date().toISOString() }] };
+  }
+  if (extracted.email === 'mx-ok@acme.example') {
+    return { ...base, website_live: null, website_status_code: null, website_title: null,
+      enrichment_errors: [{ check: 'website', kind: 'network', code: 'WEBSITE_TIMEOUT', message: 'The website request timed out.', at: new Date().toISOString() }] };
+  }
+  if (extracted.email === 'mx-timeout@acme.example') {
+    return { ...base, domain_valid: null, enrichment_errors: [
+      { check: 'mx', kind: 'network', code: 'DNS_TIMEOUT', message: 'The DNS lookup timed out.', at: new Date().toISOString() },
+    ] };
+  }
+  if (extracted.email === 'website-only@acme.example') {
+    return { ...base, domain_valid: false, enrichment_errors: [
+      { check: 'mx', kind: 'negative_result', code: 'NO_USABLE_MX', message: 'The email domain has no usable MX record.' },
+    ] };
+  }
+  if (emailDomainValue === 'gmail.com') return base;
+  if (!extracted.email) return { ...base, domain_valid: null, is_free_email: null };
+  if (extracted.email === 'both-failed@acme.example') {
+    return { ...base, domain_valid: false, website_live: false, website_status_code: 404, website_title: 'Not Found',
+      enrichment_errors: [{ check: 'mx', kind: 'negative_result', code: 'NO_USABLE_MX', message: 'The email domain has no usable MX record.' }] };
+  }
+  return base;
 }
 
 function validateExtraction(value, rawText) {
@@ -495,6 +555,28 @@ function validateExtraction(value, rawText) {
 }
 
 function testFixture(rawText) {
+  const makeRoutingFixture = (email, intent = 'SALES', confidence = 0.9) => ({
+    contact_name: null,
+    email,
+    company_name: rawText.includes('Acme') ? 'Acme' : null,
+    company_domain: rawText.includes('acme.example') ? 'acme.example' : null,
+    budget: null,
+    intent,
+    urgency: 'MEDIUM',
+    summary: intent === 'SUPPORT' ? 'The sender asks for help with an existing account.' : 'The sender asks about a business service.',
+    confidence_score: confidence,
+  });
+  if (rawText.includes('M5_CONFIDENCE_074')) return makeRoutingFixture('lead@acme.example', 'SALES', 0.74);
+  if (rawText.includes('M5_CONFIDENCE_075')) return makeRoutingFixture('lead@acme.example', 'SALES', 0.75);
+  if (rawText.includes('M5_MX_WEBSITE_TIMEOUT')) return makeRoutingFixture('mx-ok@acme.example');
+  if (rawText.includes('M5_MX_TIMEOUT')) return makeRoutingFixture('mx-timeout@acme.example');
+  if (rawText.includes('M5_WEBSITE_ONLY')) return makeRoutingFixture('website-only@acme.example');
+  if (rawText.includes('M5_GMAIL_LIVE_SITE')) return makeRoutingFixture('gmail-founder@gmail.com');
+  if (rawText.includes('M5_NO_EMAIL_LIVE_SITE')) return makeRoutingFixture(null);
+  if (rawText.includes('M5_BOTH_FAILED')) return makeRoutingFixture('both-failed@acme.example');
+  if (rawText.includes('M5_SUPPORT')) return makeRoutingFixture('support@acme.example', 'SUPPORT');
+  if (rawText.includes('M5_SPAM')) return makeRoutingFixture(null, 'SPAM');
+  if (rawText.includes('M5_UNKNOWN')) return makeRoutingFixture(null, 'UNKNOWN');
   if (rawText.includes('M4_REDIRECT')) {
     return {
       contact_name: null, email: 'm4-check@google.com', company_name: 'Google', company_domain: 'google.com', budget: null,
@@ -544,6 +626,75 @@ function testFixture(rawText) {
     contact_name: null, email: null, company_name: null, company_domain: null, budget: null,
     intent: 'UNKNOWN', urgency: 'LOW', summary: 'The lead message requests follow-up.', confidence_score: 0.5,
   };
+}
+
+function gibberishEvidence(rawText) {
+  const words = String(rawText || '').toLowerCase().match(/[a-z]+/g) || [];
+  const letters = words.join('');
+  if (words.length < 3 || letters.length < 12) return null;
+  const vowelCount = (letters.match(/[aeiouy]/g) || []).length;
+  const vowelRatio = vowelCount / letters.length;
+  const noVowelWords = words.filter((word) => word.length >= 4 && !/[aeiouy]/.test(word)).length;
+  if (vowelRatio <= 0.15) return 'low_vowel_ratio';
+  if (words.length >= 4 && noVowelWords / words.length >= 0.75) return 'mostly_consonant_tokens';
+  return null;
+}
+
+function hasUsableContactEmail(email) {
+  return typeof email === 'string'
+    && email.length <= 320
+    && /^[^\s@<>]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(email);
+}
+
+function routeLead({ rawText, extractionState, extracted, enrichment }) {
+  const gibberish = gibberishEvidence(rawText);
+  if (gibberish) {
+    return { status: 'REJECTED', routing_reason: `gibberish_${gibberish}` };
+  }
+  if (extractionState === 'complete' && extracted?.intent === 'SPAM') {
+    return { status: 'REJECTED', routing_reason: 'spam_intent_no_actionable_business_request' };
+  }
+  if (extractionState !== 'complete' || !extracted) {
+    return { status: 'NEEDS_REVIEW', routing_reason: 'extraction_failed' };
+  }
+  if (extracted.intent === 'UNKNOWN') {
+    return { status: 'NEEDS_REVIEW', routing_reason: 'ambiguous_unknown_intent' };
+  }
+  if (extracted.intent === 'SUPPORT') {
+    return { status: 'NEEDS_REVIEW', routing_reason: 'support_request' };
+  }
+  const usableEmail = hasUsableContactEmail(extracted.email);
+  if (usableEmail && enrichment?.is_free_email === true) {
+    return { status: 'NEEDS_REVIEW', routing_reason: 'legitimate_free_email_inquiry' };
+  }
+  if (!usableEmail) {
+    return { status: 'NEEDS_REVIEW', routing_reason: 'missing_usable_contact_email' };
+  }
+  if (extracted.intent !== 'SALES' && extracted.intent !== 'PARTNERSHIP') {
+    return { status: 'NEEDS_REVIEW', routing_reason: 'intent_not_sales_or_partnership' };
+  }
+  if (extracted.confidence_score < 0.75) {
+    return { status: 'NEEDS_REVIEW', routing_reason: 'confidence_below_0_75' };
+  }
+  if (enrichment?.domain_valid === true && enrichment?.is_free_email === false) {
+    return {
+      status: 'AUTO_QUALIFIED',
+      routing_reason: extracted.intent === 'SALES' ? 'sales_verified_business_mx' : 'partnership_verified_business_mx',
+    };
+  }
+  if (enrichment?.website_live === true) {
+    return {
+      status: 'AUTO_QUALIFIED',
+      routing_reason: extracted.intent === 'SALES' ? 'sales_live_company_website' : 'partnership_live_company_website',
+    };
+  }
+  return { status: 'NEEDS_REVIEW', routing_reason: 'business_verification_unconfirmed' };
+}
+
+function persistRouting(record, extractionState, extracted, enrichment) {
+  const route = routeLead({ rawText: record.raw_text, extractionState, extracted, enrichment });
+  const routedAt = new Date().toISOString();
+  storeRouting.run(route.status, route.routing_reason, routedAt, record.lead_id);
 }
 
 async function simulatedProvider(rawText, signal) {
@@ -650,6 +801,7 @@ async function intakeLead(input) {
       enrichment_skipped: [{ check: 'all', code: 'EXTRACTION_FAILED', reason: 'Enrichment requires a successful extraction.' }],
     };
     storeEnrichment.run('skipped', JSON.stringify(skipped), failedAt, record.lead_id);
+    persistRouting(record, 'failed', null, skipped);
     return { ...findLeadById.get(record.lead_id), duplicate: false };
   }
 
@@ -671,6 +823,7 @@ async function intakeLead(input) {
   }
   const enrichmentState = enrichment.enrichment_errors.some((item) => item.kind === 'network') ? 'partial' : 'complete';
   storeEnrichment.run(enrichmentState, JSON.stringify(enrichment), new Date().toISOString(), record.lead_id);
+  persistRouting(record, 'complete', extracted, enrichment);
   return { ...findLeadById.get(record.lead_id), duplicate: false };
 }
 
@@ -698,6 +851,11 @@ function publicLead(record) {
     extraction_updated_at: record.extraction_updated_at,
     enrichment_state: record.enrichment_state || 'not_started',
     enrichment_updated_at: record.enrichment_updated_at || null,
+    status: record.status || null,
+    routing_reason: record.routing_reason || null,
+    routed_at: record.routed_at || null,
+    routing_state: record.routing_state || 'not_started',
+    enrichment,
     ...enrichment,
   };
 }
@@ -927,10 +1085,12 @@ const server = http.createServer(async (req, res) => {
             throw new HttpError(400, 'CSV_COLUMN_COUNT', `Expected ${header.length} columns but found ${csvRow.values.length}.`);
           }
           const record = await intakeLead(payload);
+          const publicRecord = publicLead(record);
           results.push({
             line: csvRow.line,
-            ...publicLead(record),
+            ...publicRecord,
             status: record.duplicate ? 'duplicate' : 'saved',
+            routing_status: publicRecord.status,
           });
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;

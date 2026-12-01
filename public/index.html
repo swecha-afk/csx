@@ -13,7 +13,7 @@
     <header class="page-header">
       <p class="eyebrow">CHISQUAREX · INTAKE</p>
       <h1>Lead intake</h1>
-      <p class="intro">Save an individual inquiry or import a CSV. Processing and qualification will be added in a later milestone.</p>
+      <p class="intro">Save an individual inquiry or import a CSV. New leads are extracted, enriched, and routed automatically; review actions and delivery come later.</p>
     </header>
 
     <section class="panel" aria-labelledby="single-heading">
@@ -52,13 +52,21 @@
   "lead_id": "&lt;generated-lead-id&gt;",
   "source": "form",
   "duplicate": false,
-  "created_at": "&lt;ISO-8601 timestamp&gt;"
+  "created_at": "&lt;ISO-8601 timestamp&gt;",
+  "status": "NEEDS_REVIEW",
+  "routing_reason": "confidence_below_0_75",
+  "routing_state": "complete",
+  "extracted": "&lt;validated extraction object&gt;",
+  "enrichment": "&lt;stored enrichment object&gt;"
 }</code></pre></div>
       <div class="response-example duplicate-response"><span>Matching message · 200 OK</span><pre><code>{
   "lead_id": "&lt;existing-lead-id&gt;",
   "source": "email",
   "duplicate": true,
-  "created_at": "&lt;ISO-8601 timestamp&gt;"
+  "created_at": "&lt;ISO-8601 timestamp&gt;",
+  "status": "AUTO_QUALIFIED",
+  "routing_reason": "sales_verified_business_mx",
+  "routing_state": "complete"
 }</code></pre></div>
     </section>
 

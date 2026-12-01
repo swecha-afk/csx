@@ -1,6 +1,6 @@
 # ChiSquareX lead intake
 
-Milestones 1–4 provide raw lead intake, durable persistence, cross-channel deduplication, structured LLM extraction, and live email-domain and website enrichment through a public API, a single-lead form, and sequential CSV upload. Routing, review actions, outbound delivery, and deployment are later milestones.
+Milestones 1–5 provide raw lead intake, durable persistence, cross-channel deduplication, structured LLM extraction, live email-domain and website enrichment, and deterministic routing through a public API, a single-lead form, and sequential CSV upload. Human review actions, outbound delivery, and deployment are later milestones.
 
 ## Requirements
 
@@ -32,15 +32,26 @@ After successful extraction, the backend queries MX records for the extracted em
 
 The response includes `domain_valid`, `is_free_email`, `website_live`, `website_status_code`, `website_title`, `enrichment_errors`, `enrichment_skipped`, `enrichment_state`, and `enrichment_updated_at`. `domain_valid` is `false` when there is no usable MX record and `null` when no email domain was available or the lookup failed. A usable MX record confirms the domain's mail configuration only; it does not verify an individual mailbox. Website results are independent: skipped checks appear in `enrichment_skipped`, while network failures appear in `enrichment_errors`. A negative MX result is marked with `kind: negative_result`; DNS and HTTPS failures use `kind: network`. Enrichment failures preserve the lead and extraction. Existing records migrate as `not_started` and are not automatically looked up.
 
+## Deterministic routing
+
+Each new lead receives a persisted `status`, `routing_reason`, and `routed_at` after extraction and enrichment. Rule precedence is:
+
+1. `REJECTED` for extraction intent `SPAM` or clearly gibberish text. The conservative gibberish check requires at least 12 ASCII letters in 3 or more words and a vowel ratio at or below 0.15, or at least 4 words with 75% of words of 4+ letters containing no vowel. It does not reject an `UNKNOWN` intent by itself.
+2. `NEEDS_REVIEW` for extraction failure, `UNKNOWN`, `SUPPORT`, valid free-email inquiries, or no syntactically usable email address. A usable email is format-only; MX is evaluated independently.
+3. `AUTO_QUALIFIED` for `SALES` or `PARTNERSHIP` at confidence `>= 0.75`, with a usable email, when either non-free email-domain MX is verified or the company website is live. Either branch is sufficient; the other branch's result/error remains in `enrichment`.
+4. All remaining leads are `NEEDS_REVIEW` with a specific reason.
+
+`routing_state` is `pending` while a new lead is being processed, `complete` after a decision, and `not_started` for historical rows. Existing IDs and records are preserved; schema migration adds nullable routing fields without retroactively routing old leads. If a process stops mid-request, the row remains `pending` and a duplicate returns that stored state without rerunning providers.
+
 ## Public ingest API
 
 ```powershell
 curl.exe -i -X POST http://localhost:3000/api/ingest -H "Content-Type: application/json" -d '{"source":"email","raw_text":"Hi, I would like to discuss a partnership."}'
 ```
 
-New messages return `201 Created` with `lead_id`, `source`, `duplicate: false`, `created_at`, `extraction_state`, `extracted`, and `extraction_error`. A duplicate returns `200 OK` with the existing `lead_id`, `duplicate: true`, and the stored extraction state/result. Allowed sources: `email`, `form`, `dm`, `transcript`. The endpoint has no login or session requirement. Optional `external_id` is stored on new records and does not affect duplicate matching.
+New messages return `201 Created` with `lead_id`, `source`, `duplicate: false`, `created_at`, `extraction_state`, `extracted`, `extraction_error`, nested `enrichment`, `status`, `routing_reason`, `routed_at`, and `routing_state`. A duplicate returns `200 OK` with the same lead ID and stored extraction, enrichment, and routing result. Allowed sources: `email`, `form`, `dm`, `transcript`. The endpoint has no login or session requirement. Optional `external_id` is stored on new records and does not affect duplicate matching.
 
-Extraction returns nullable `contact_name`, `email`, `company_name`, `company_domain`, and `budget`; enum `intent` and `urgency`; a `summary`; and a confidence score from 0 to 1. The backend strictly validates the response, grounds nullable contact details, domains, and budgets in the submitted text, and computes `missing_fields`. `extraction_error` includes a safe error code, message, and timestamp when extraction fails. Routing status is not produced in this milestone.
+Extraction returns nullable `contact_name`, `email`, `company_name`, `company_domain`, and `budget`; enum `intent` and `urgency`; a `summary`; and a confidence score from 0 to 1. The backend strictly validates the response, grounds nullable contact details, domains, and budgets in the submitted text, and computes `missing_fields`. `extraction_error` includes a safe error code, message, and timestamp when extraction fails.
 
 Deduplication matches `raw_text` after normalizing CRLF/CR line endings to LF and trimming surrounding whitespace. It is cross-channel and ignores `source` and `external_id`; the original submitted text is retained. SQLite enforces a unique canonical normalized-text key. Existing duplicate rows are preserved, and the oldest row by `created_at` (then SQLite row order for ties) is used for future matches.
 
@@ -58,7 +69,7 @@ curl.exe -s -X POST http://localhost:3000/api/ingest -H "Content-Type: applicati
 
 Try another unique message without an email or budget and confirm those values are `null` and both names appear in `extracted.missing_fields`. Repeat either exact message to confirm a `200` duplicate includes the same ID and extraction state. The CSV page shows each row's save/duplicate result and extraction outcome.
 
-The test-only simulators are available only when starting the server with `NODE_ENV=test`. `CSX_LLM_TEST_MODE` accepts `success`, `malformed`, `timeout`, `rate-limit`, `slow`, or `selective-malformed`; `CSX_ENRICHMENT_TEST_MODE` accepts `timeout-mx` or `timeout-website`. Do not use these settings in a production process. For example:
+The test-only simulators are available only when starting the server with `NODE_ENV=test`. `CSX_LLM_TEST_MODE` accepts `success`, `malformed`, `timeout`, `rate-limit`, `slow`, or `selective-malformed`; `CSX_ENRICHMENT_TEST_MODE` accepts `timeout-mx` or `timeout-website`; and `CSX_ROUTING_TEST_MODE=fixed` supplies deterministic enrichment outcomes for routing threshold checks. Do not use these settings in a production process. For example:
 
 ```powershell
 $env:NODE_ENV = "test"
@@ -66,3 +77,5 @@ $env:CSX_LLM_TEST_MODE = "malformed"
 $env:GEMINI_TIMEOUT_MS = "500"
 node server.js
 ```
+
+For repeatable routing checks, start a separate test server with `$env:NODE_ENV="test"`, `$env:CSX_LLM_TEST_MODE="success"`, and `$env:CSX_ROUTING_TEST_MODE="fixed"`. Use unique raw text containing `M5_CONFIDENCE_074` or `M5_CONFIDENCE_075`, `M5_MX_WEBSITE_TIMEOUT`, `M5_WEBSITE_ONLY`, `M5_GMAIL_LIVE_SITE`, `M5_NO_EMAIL_LIVE_SITE`, `M5_BOTH_FAILED`, `M5_SUPPORT`, `M5_SPAM`, or `M5_UNKNOWN`, plus the example email/domain values. The gibberish fixture is `asdf qwer zxcv hjkl`. These fixed fixtures test the shared API pipeline without calling external providers.

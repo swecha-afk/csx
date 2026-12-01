@@ -76,6 +76,14 @@ function enrichmentLabel(body) {
   return `Enrichment ${state}: ${mxLabel}; ${websiteLabel}.`;
 }
 
+function routingLabel(body) {
+  if (body.routing_state === 'pending') return 'Routing pending.';
+  if (!body.routing_state || body.routing_state === 'not_started') return 'Routing not started.';
+  const status = ['REJECTED', 'NEEDS_REVIEW', 'AUTO_QUALIFIED'].includes(body.status)
+    ? body.status : body.routing_status;
+  return `Routing: ${status || 'NEEDS_REVIEW'} (${body.routing_reason || 'no_reason'}).`;
+}
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const button = form.querySelector('button[type="submit"]');
@@ -91,7 +99,7 @@ form.addEventListener('submit', async (event) => {
     if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status}).`);
     showResult(
       singleResult,
-      `${body.duplicate ? 'Existing lead' : 'Saved lead'} ${body.lead_id}. ${extractionLabel(body)} ${enrichmentLabel(body)}`,
+      `${body.duplicate ? 'Existing lead' : 'Saved lead'} ${body.lead_id}. ${extractionLabel(body)} ${enrichmentLabel(body)} ${routingLabel(body)}`,
       body.extraction_state === 'failed' ? 'error' : 'success'
     );
   } catch (error) {
@@ -131,7 +139,7 @@ uploadButton.addEventListener('click', async () => {
       status.textContent = row.status === 'duplicate' ? 'Duplicate' : row.status === 'saved' ? 'Saved' : 'Error';
       const detail = document.createElement('td');
       detail.textContent = row.lead_id
-        ? `${row.duplicate ? 'Existing lead' : 'Lead'} ${row.lead_id}. ${extractionLabel(row)} ${enrichmentLabel(row)}`
+        ? `${row.duplicate ? 'Existing lead' : 'Lead'} ${row.lead_id}. ${extractionLabel(row)} ${enrichmentLabel(row)} ${routingLabel(row)}`
         : row.error?.message || 'Not recoverable';
       tr.append(line, status, detail);
       resultsBody.append(tr);
