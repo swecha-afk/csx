@@ -44,6 +44,7 @@
           <section class="detail-card"><h4>Extraction</h4><p id="detail-extraction-state"></p><pre id="detail-original-extraction"></pre><p class="hint">Original extraction is retained as audit evidence.</p><pre id="detail-current-extraction"></pre></section>
           <section class="detail-card"><h4>Email and website checks</h4><p id="detail-enrichment"></p><pre id="detail-original-enrichment"></pre></section>
           <section class="detail-card"><h4>Original routing</h4><dl id="detail-routing"></dl></section>
+          <section class="detail-card delivery-card"><h4>Outbound webhook delivery</h4><div id="detail-deliveries"></div></section>
           <section class="detail-card audit-card"><h4>Audit trail</h4><div id="detail-audit"></div></section>
         </div>
         <section id="review-area" class="review-area" hidden>
@@ -58,6 +59,21 @@
           <p id="review-result" class="result" role="status" aria-live="polite"></p>
         </section>
       </section>
+    </section>
+
+    <section class="panel" aria-labelledby="outbound-settings-heading">
+      <div class="section-heading">
+        <div><p class="eyebrow">OUTBOUND DELIVERY</p><h2 id="outbound-settings-heading">Webhook settings</h2></div>
+        <span class="step-label">HTTPS</span>
+      </div>
+      <p class="section-copy">Save a public HTTPS receiver for newly Auto-Qualified or Approved leads. The destination stays on the server and is never included in lead responses or logs.</p>
+      <form id="webhook-settings-form">
+        <label for="webhook-destination">Destination URL</label>
+        <input id="webhook-destination" name="destination_url" type="url" maxlength="2048" autocomplete="off" placeholder="https://receiver.example/webhook">
+        <div class="review-actions"><button class="secondary" id="clear-webhook-settings" type="button">Clear destination</button><button class="primary" type="submit">Save destination</button></div>
+      </form>
+      <p id="webhook-settings-status" class="result" role="status" aria-live="polite"></p>
+      <p class="hint">A timeout can happen after the receiver accepted a request. Retrying may deliver a duplicate; receivers should deduplicate by event ID.</p>
     </section>
 
     <section class="panel" aria-labelledby="single-heading">

@@ -19,6 +19,9 @@ const webhookUrl = document.querySelector('#webhook-url');
 const webhookCommand = document.querySelector('#webhook-command');
 const copyWebhookButton = document.querySelector('#copy-webhook-command');
 const copyStatus = document.querySelector('#copy-status');
+const webhookSettingsForm = document.querySelector('#webhook-settings-form');
+const webhookDestinationInput = document.querySelector('#webhook-destination');
+const webhookSettingsStatus = document.querySelector('#webhook-settings-status');
 
 webhookUrl.textContent = webhookEndpoint;
 const powershellCommand = `curl.exe -i -X POST "${webhookEndpoint}" -H "Content-Type: application/json" --data-raw '{"source":"form","raw_text":"PowerShell webhook smoke test."}'`;
@@ -210,6 +213,52 @@ function renderAuditEvents(events) {
   }
 }
 
+function renderDeliveryEvents(events) {
+  const target = document.querySelector('#detail-deliveries');
+  target.replaceChildren();
+  if (!events?.length) {
+    const empty = document.createElement('p'); empty.className = 'hint';
+    empty.textContent = 'No outbound event. Rejected and unapproved leads do not trigger delivery.';
+    target.append(empty); return;
+  }
+  for (const event of events) {
+    const entry = document.createElement('article'); entry.className = 'audit-event';
+    const heading = document.createElement('strong');
+    heading.textContent = `${event.event_type} · ${event.status.toUpperCase()} · ${event.event_id}`;
+    entry.append(heading);
+    const created = document.createElement('p'); created.textContent = `Event created: ${event.created_at}`; entry.append(created);
+    if (!event.attempts?.length) {
+      const pending = document.createElement('p'); pending.textContent = 'Delivery pending.'; entry.append(pending);
+    }
+    for (const attempt of event.attempts || []) {
+      const detail = document.createElement('p');
+      const http = attempt.http_status == null ? '' : ` · HTTP ${attempt.http_status}`;
+      const error = attempt.error_code ? ` · ${attempt.error_code}: ${attempt.error_message}` : '';
+      detail.textContent = `Attempt ${attempt.attempt_number} · ${attempt.started_at} · ${attempt.outcome}${http}${error}`;
+      entry.append(detail);
+    }
+    if (event.retryable) {
+      const retry = document.createElement('button'); retry.className = 'secondary retry-webhook';
+      retry.type = 'button'; retry.textContent = 'Retry Webhook';
+      retry.addEventListener('click', async () => {
+        retry.disabled = true;
+        try {
+          const response = await fetch(`/api/webhook-events/${encodeURIComponent(event.event_id)}/retry`, { method: 'POST' });
+          const body = await response.json();
+          if (!response.ok) throw new Error(body.error?.message || 'Webhook retry failed.');
+          await openLead(activeLead.lead_id);
+        } catch (error) {
+          retry.disabled = false;
+          const message = document.createElement('p'); message.className = 'result error'; message.textContent = error.message;
+          entry.append(message);
+        }
+      });
+      entry.append(retry);
+    }
+    target.append(entry);
+  }
+}
+
 function renderLeadDetail(lead) {
   activeLead = lead;
   leadDetail.hidden = false;
@@ -231,6 +280,7 @@ function renderLeadDetail(lead) {
     : enrichmentLabel(lead);
   document.querySelector('#detail-enrichment').textContent = `${enrichmentSummary} ${lead.enrichment_skipped?.map((item) => `${item.check}: skipped (${item.reason})`).join(' · ') || ''} ${lead.enrichment_errors?.map((item) => `${item.check}: ${item.code} — ${item.message}`).join(' · ') || ''}`.trim();
   showJson(document.querySelector('#detail-original-enrichment'), lead.original_enrichment);
+  renderDeliveryEvents(lead.delivery_events);
   appendMetadata(document.querySelector('#detail-routing'), [
     ['Current status', displayStatus(lead)], ['Original route', lead.routing_status || 'Not routed'],
     ['Routing reason', lead.routing_reason], ['Routing state', lead.routing_state],
@@ -271,6 +321,46 @@ document.querySelectorAll('[data-filter]').forEach((button) => {
 });
 
 document.querySelector('#back-to-list').addEventListener('click', () => { leadDetail.hidden = true; });
+async function refreshWebhookSettingState() {
+  try {
+    const response = await fetch('/api/webhook-settings');
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error?.message || 'Could not load webhook settings.');
+    webhookSettingsStatus.textContent = body.configured
+      ? 'A destination is configured. Its URL is hidden after saving.'
+      : 'No destination is configured. Qualified leads will show a skipped attempt until one is saved.';
+  } catch (error) { webhookSettingsStatus.textContent = error.message || 'Could not load webhook settings.'; }
+}
+
+webhookSettingsForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  try {
+    const response = await fetch('/api/webhook-settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ destination_url: webhookDestinationInput.value.trim() }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error?.message || 'Could not save webhook settings.');
+    webhookDestinationInput.value = '';
+    webhookSettingsStatus.textContent = body.configured
+      ? 'Destination saved on the server. The URL is not returned or logged.'
+      : 'Destination cleared. Future qualifying events will be recorded as skipped.';
+  } catch (error) { webhookSettingsStatus.textContent = error.message || 'Could not save webhook settings.'; }
+});
+
+document.querySelector('#clear-webhook-settings').addEventListener('click', async () => {
+  try {
+    const response = await fetch('/api/webhook-settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ destination_url: null }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error?.message || 'Could not clear webhook settings.');
+    webhookDestinationInput.value = '';
+    webhookSettingsStatus.textContent = 'Destination cleared. Future qualifying events will be recorded as skipped.';
+  } catch (error) { webhookSettingsStatus.textContent = error.message || 'Could not clear webhook settings.'; }
+});
+void refreshWebhookSettingState();
+
 document.querySelector('#export-leads').addEventListener('click', async () => {
   const button = document.querySelector('#export-leads');
   button.disabled = true;

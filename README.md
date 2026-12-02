@@ -1,6 +1,6 @@
 # ChiSquareX lead intake
 
-Milestones 1–6 provide raw lead intake, durable persistence, cross-channel deduplication, structured LLM extraction, live email-domain and website enrichment, deterministic routing, and a human review dashboard through a public API, a single-lead form, and sequential CSV upload. Outbound delivery and deployment are later milestones.
+Milestones 1–7 provide raw lead intake, durable persistence, cross-channel deduplication, structured LLM extraction, live email-domain and website enrichment, deterministic routing, a human review dashboard, and outbound webhook delivery through a public API, a single-lead form, and sequential CSV upload. Deployment is a later milestone.
 
 ## Requirements
 
@@ -22,6 +22,16 @@ The no-login dashboard lists leads under All, Auto-Qualified, Needs Review, Appr
 Only `NEEDS_REVIEW` leads can be approved or rejected. Review edits are validated on the server, `missing_fields` is recomputed, and the original raw message and extraction stay unchanged. The current reviewed extraction is kept separately. If the email or company domain changes, the effective enrichment is marked stale; original checks remain visible under Original enrichment and are not evidence for the edited values. A review decision, field changes, note, and timestamp are committed with one conditional status update and one audit event. A repeated or stale decision returns HTTP `409 REVIEW_CONFLICT`.
 
 Export to CSV downloads only the active status filter. Fields are quoted and escaped for commas, quotes, and line breaks; values beginning with spreadsheet formula prefixes are prefixed with an apostrophe.
+
+## Outbound webhooks
+
+In **Webhook settings**, save or clear a destination without logging in. Production destinations must use public HTTPS. The URL is stored server-side; settings responses, lead responses, and logs expose only whether a destination is configured. Each attempt resolves the destination at send time, rejects non-public addresses, pins the request to a verified public IP, verifies TLS, applies the `WEBHOOK_TIMEOUT_MS` timeout (5 seconds by default), and does not follow redirects.
+
+A newly `AUTO_QUALIFIED` lead creates one `lead.auto_qualified` delivery event in the same SQLite transaction as its route status. A review approval creates one `lead.approved` event atomically with the review and audit event. Rejected leads, unapproved leads, duplicates, repeated decisions, and historical records do not create initial events. Event payloads contain the stable `event_id`, structured lead data, the reviewed extraction for approvals, and effective plus original enrichment fields so stale verification is explicit.
+
+Open a lead to see its event IDs and timestamped attempt history. A 2xx response is `DELIVERED`; non-2xx is `FAILED`; timeout is `UNKNOWN` because the receiver may have accepted the request before the connection timed out; missing configuration is `SKIPPED`. A failed, unknown, or skipped event can be retried manually from the detail view. Retry sends the stored payload with the same event ID. A receiver can receive the first attempt and the retry, so it should deduplicate requests using `event_id` (also sent as `Idempotency-Key`). Delivery outcomes never change the lead's routing or review status. If the server restarts during an attempt, the attempt is recovered as `UNKNOWN` and remains manually retryable; it is never marked delivered based on an incomplete request.
+
+Evaluator walkthrough: clear the destination, submit a fresh lead that routes to `AUTO_QUALIFIED` and confirm a `SKIPPED` event; configure a controlled public HTTPS receiver and retry; submit another qualifying lead and approve a `NEEDS_REVIEW` lead; check the receiver payloads and event IDs; then retry a simulated non-2xx or timeout and confirm the event ID stays constant. Rejected and unapproved leads should show no outbound event. The local test receiver is available only when `NODE_ENV=test` and `CSX_WEBHOOK_TEST_RECEIVER=1`; its loopback HTTP exception is additionally gated by `CSX_WEBHOOK_TEST_ALLOW_LOCAL=1` and is not available in normal app runs.
 
 ## Gemini extraction setup
 
@@ -62,6 +72,8 @@ New messages return `201 Created` with `lead_id`, `source`, `duplicate: false`, 
 Extraction returns nullable `contact_name`, `email`, `company_name`, `company_domain`, and `budget`; enum `intent` and `urgency`; a `summary`; and a confidence score from 0 to 1. The backend strictly validates the response, grounds nullable contact details, domains, and budgets in the submitted text, and computes `missing_fields`. `extraction_error` includes a safe error code, message, and timestamp when extraction fails.
 
 The review API is `POST /api/leads/{lead_id}/review` with `decision` (`APPROVED` or `REJECTED`), the current `review_version`, and the full editable `extracted` object. Include an optional `review_note`. The response is `200`; invalid fields return `400`, and a stale/completed review returns `409 REVIEW_CONFLICT`. `GET /api/leads/{lead_id}` includes the original and current extraction, original/current enrichment, routing evidence, timestamps, and audit events. `GET /api/leads?filter=...` supports the dashboard filters; `GET /api/leads/export.csv?filter=...` uses the same filter values.
+
+Webhook settings use `GET /api/webhook-settings` (returns only `configured`) and `POST /api/webhook-settings` with `{"destination_url":"https://..."}`; send `null` to clear. Retry uses `POST /api/webhook-events/{event_id}/retry`. Lead detail includes `delivery_events` and attempt outcomes but never destination URLs or saved payloads.
 
 Deduplication matches `raw_text` after normalizing CRLF/CR line endings to LF and trimming surrounding whitespace. It is cross-channel and ignores `source` and `external_id`; the original submitted text is retained. SQLite enforces a unique canonical normalized-text key. Existing duplicate rows are preserved, and the oldest row by `created_at` (then SQLite row order for ties) is used for future matches.
 

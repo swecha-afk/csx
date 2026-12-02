@@ -18,7 +18,7 @@ const MAX_CSV_BYTES = 2 * 1024 * 1024;
 const MAX_CSV_ROWS = 500;
 const SOURCES = new Set(['email', 'form', 'dm', 'transcript']);
 const DEDUPE_SCHEMA_VERSION = 2;
-const CURRENT_SCHEMA_VERSION = 6;
+const CURRENT_SCHEMA_VERSION = 7;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
 const GEMINI_TIMEOUT_MS = readPositiveInteger(process.env.GEMINI_TIMEOUT_MS, 15000, 60000);
@@ -26,6 +26,9 @@ const GEMINI_MIN_INTERVAL_MS = readNonNegativeInteger(process.env.GEMINI_MIN_INT
 const DNS_TIMEOUT_MS = readPositiveInteger(process.env.DNS_TIMEOUT_MS, 4000, 30000);
 const WEBSITE_TIMEOUT_MS = readPositiveInteger(process.env.WEBSITE_TIMEOUT_MS, 6000, 30000);
 const WEBSITE_MAX_BYTES = readPositiveInteger(process.env.WEBSITE_MAX_BYTES, 512 * 1024, 2 * 1024 * 1024);
+const WEBHOOK_TIMEOUT_MS = readPositiveInteger(process.env.WEBHOOK_TIMEOUT_MS, 5000, 30000);
+const WEBHOOK_TEST_ALLOW_LOCAL = process.env.NODE_ENV === 'test' && process.env.CSX_WEBHOOK_TEST_ALLOW_LOCAL === '1';
+const WEBHOOK_TEST_RECEIVER = process.env.NODE_ENV === 'test' && process.env.CSX_WEBHOOK_TEST_RECEIVER === '1';
 const LLM_TEST_MODE = process.env.NODE_ENV === 'test' ? (process.env.CSX_LLM_TEST_MODE || '') : '';
 const ENRICHMENT_TEST_MODE = process.env.NODE_ENV === 'test' ? (process.env.CSX_ENRICHMENT_TEST_MODE || '') : '';
 const ROUTING_TEST_MODE = process.env.NODE_ENV === 'test' ? (process.env.CSX_ROUTING_TEST_MODE || '') : '';
@@ -105,6 +108,32 @@ db.exec(`
     routing_reason TEXT,
     field_changes_json TEXT NOT NULL,
     review_note TEXT
+  );
+  CREATE TABLE IF NOT EXISTS webhook_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    destination_url TEXT,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS delivery_events (
+    event_id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(lead_id),
+    event_type TEXT NOT NULL,
+    event_status TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS delivery_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL REFERENCES delivery_events(event_id),
+    attempt_number INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    outcome TEXT NOT NULL,
+    http_status INTEGER,
+    error_code TEXT,
+    error_message TEXT,
+    UNIQUE (event_id, attempt_number)
   );
 `);
 
@@ -216,6 +245,28 @@ const insertAuditEvent = db.prepare(`
     field_changes_json, review_note
   ) VALUES (?, ?, 'REVIEW_DECISION', ?, ?, ?, ?, ?, ?)
 `);
+const findWebhookSettings = db.prepare('SELECT destination_url, updated_at FROM webhook_settings WHERE id = 1');
+const saveWebhookSettings = db.prepare(`
+  INSERT INTO webhook_settings (id, destination_url, updated_at) VALUES (1, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET destination_url = excluded.destination_url, updated_at = excluded.updated_at
+`);
+const findDeliveryEvent = db.prepare('SELECT * FROM delivery_events WHERE event_id = ?');
+const insertDeliveryEvent = db.prepare(`
+  INSERT INTO delivery_events (event_id, lead_id, event_type, event_status, payload_json, created_at, updated_at)
+  VALUES (?, ?, ?, 'queued', ?, ?, ?)
+`);
+const insertDeliveryAttempt = db.prepare(`
+  INSERT INTO delivery_attempts (attempt_id, event_id, attempt_number, started_at, outcome)
+  VALUES (?, ?, ?, ?, 'IN_PROGRESS')
+`);
+const listDeliveryAttempts = db.prepare(`
+  SELECT attempt_id, attempt_number, started_at, completed_at, outcome, http_status, error_code, error_message
+  FROM delivery_attempts WHERE event_id = ? ORDER BY attempt_number ASC
+`);
+const listDeliveryEvents = db.prepare(`SELECT * FROM delivery_events WHERE lead_id = ? ORDER BY created_at ASC, rowid ASC`);
+let testWebhookReceived = [];
+let testWebhookFailureCount = Number(process.env.CSX_WEBHOOK_TEST_FAIL_COUNT || 0);
+let testWebhookHangCount = Number(process.env.CSX_WEBHOOK_TEST_HANG_COUNT || 0);
 
 const EXTRACTION_SYSTEM_INSTRUCTION = [
   'Extract only information explicitly supported by the supplied lead text.',
@@ -494,6 +545,193 @@ async function enrichExtractedLead(extracted) {
   return result;
 }
 
+function validateWebhookDestination(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim() || rawUrl.trim().length > 2048) {
+    throw new HttpError(400, 'INVALID_WEBHOOK_URL', 'Enter a destination URL of 1 to 2048 characters.');
+  }
+  let destination;
+  try { destination = new URL(rawUrl.trim()); }
+  catch { throw new HttpError(400, 'INVALID_WEBHOOK_URL', 'Destination must be a valid public HTTPS URL.'); }
+  const host = destination.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const localTestUrl = WEBHOOK_TEST_ALLOW_LOCAL && destination.protocol === 'http:' && ['127.0.0.1', '::1'].includes(host);
+  if ((!localTestUrl && destination.protocol !== 'https:') || destination.username || destination.password || destination.hash || !host) {
+    throw new HttpError(400, 'INVALID_WEBHOOK_URL', 'Destination must be a public HTTPS URL without embedded credentials or a fragment.');
+  }
+  return destination;
+}
+
+async function resolveWebhookAddress(hostname, protocol) {
+  const normalizedHost = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (WEBHOOK_TEST_ALLOW_LOCAL && protocol === 'http:' && ['127.0.0.1', '::1'].includes(normalizedHost)) {
+    return { address: normalizedHost, family: isIP(normalizedHost) };
+  }
+  if (isIP(normalizedHost)) {
+    if (!isPublicAddress(normalizedHost)) throw new Error('WEBHOOK_UNSAFE_DESTINATION');
+    return { address: normalizedHost, family: isIP(normalizedHost) };
+  }
+  const results = await withDnsTimeout(async (resolver) => Promise.allSettled([
+    resolver.resolve4(normalizedHost), resolver.resolve6(normalizedHost),
+  ]));
+  const addresses = results.flatMap((result) => result.status === 'fulfilled'
+    ? result.value.map((address) => ({ address, family: isIP(address) })) : []);
+  if (!addresses.length) {
+    const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
+    if (errors.some((error) => error instanceof EnrichmentError && error.code === 'DNS_TIMEOUT')) throw new Error('WEBHOOK_DNS_TIMEOUT');
+    throw new Error('WEBHOOK_DNS_FAILED');
+  }
+  if (addresses.some(({ address }) => !isPublicAddress(address))) throw new Error('WEBHOOK_UNSAFE_DESTINATION');
+  return addresses[0];
+}
+
+function sendWebhookRequest(destination, address, payload) {
+  const transport = destination.protocol === 'http:' ? require('node:http') : https;
+  const body = Buffer.from(JSON.stringify(payload));
+  return new Promise((resolve, reject) => {
+    const request = transport.request({
+      protocol: destination.protocol,
+      hostname: destination.hostname.replace(/^\[|\]$/g, ''),
+      port: destination.port || (destination.protocol === 'https:' ? 443 : 80),
+      path: `${destination.pathname}${destination.search}`,
+      method: 'POST',
+      ...(destination.protocol === 'https:' ? { servername: isIP(destination.hostname.replace(/^\[|\]$/g, '')) ? undefined : destination.hostname.replace(/^\[|\]$/g, ''), rejectUnauthorized: true } : {}),
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': body.length,
+        'Idempotency-Key': payload.event_id,
+        'X-ChiSquareX-Event-ID': payload.event_id,
+        'User-Agent': 'ChiSquareX-Webhook/1.0',
+      },
+      lookup: (_hostname, options, callback) => {
+        if (options?.all) callback(null, [address]);
+        else callback(null, address.address, address.family);
+      },
+    }, (response) => {
+      const statusCode = response.statusCode || null;
+      response.resume(); // Drain without retaining receiver-controlled response data.
+      resolve({ statusCode }); // Redirects are deliberately not followed.
+    });
+    const timer = setTimeout(() => request.destroy(Object.assign(new Error('WEBHOOK_TIMEOUT'), { code: 'WEBHOOK_TIMEOUT' })), WEBHOOK_TIMEOUT_MS);
+    request.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error?.code === 'WEBHOOK_TIMEOUT' ? error : Object.assign(new Error(error?.code || 'WEBHOOK_REQUEST_FAILED'), { code: error?.code || 'WEBHOOK_REQUEST_FAILED' }));
+    });
+    request.on('response', () => clearTimeout(timer));
+    request.on('close', () => clearTimeout(timer));
+    request.end(body);
+  });
+}
+
+function beginDeliveryAttempt(eventId) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const event = findDeliveryEvent.get(eventId);
+    if (!event) throw new HttpError(404, 'DELIVERY_EVENT_NOT_FOUND', 'Webhook delivery event was not found.');
+    if (event.event_status === 'delivered') throw new HttpError(409, 'DELIVERY_ALREADY_SUCCEEDED', 'This webhook event was already delivered.');
+    if (event.event_status === 'in_progress') throw new HttpError(409, 'DELIVERY_IN_PROGRESS', 'A delivery attempt for this event is already in progress.');
+    const attemptNumber = db.prepare('SELECT COALESCE(MAX(attempt_number), 0) + 1 AS next FROM delivery_attempts WHERE event_id = ?').get(eventId).next;
+    const startedAt = new Date().toISOString();
+    const attemptId = randomUUID();
+    insertDeliveryAttempt.run(attemptId, eventId, attemptNumber, startedAt);
+    db.prepare("UPDATE delivery_events SET event_status = 'in_progress', updated_at = ? WHERE event_id = ? AND event_status <> 'delivered' AND event_status <> 'in_progress'").run(startedAt, eventId);
+    db.exec('COMMIT');
+    return { event, attemptId, attemptNumber, startedAt, destinationUrl: findWebhookSettings.get()?.destination_url || null };
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function finishDeliveryAttempt(attempt, outcome, httpStatus = null, errorCode = null, errorMessage = null) {
+  const completedAt = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`UPDATE delivery_attempts SET completed_at = ?, outcome = ?, http_status = ?, error_code = ?, error_message = ?
+      WHERE attempt_id = ? AND outcome = 'IN_PROGRESS'`).run(completedAt, outcome, httpStatus, errorCode, errorMessage, attempt.attemptId);
+    db.prepare('UPDATE delivery_events SET event_status = ?, updated_at = ? WHERE event_id = ? AND event_status = ?')
+      .run(outcome.toLowerCase(), completedAt, attempt.event.event_id, 'in_progress');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+async function attemptWebhookDelivery(eventId) {
+  const attempt = beginDeliveryAttempt(eventId);
+  if (!attempt.destinationUrl) {
+    finishDeliveryAttempt(attempt, 'SKIPPED', null, 'WEBHOOK_NOT_CONFIGURED', 'No outbound webhook destination is configured.');
+    return;
+  }
+  try {
+    const destination = validateWebhookDestination(attempt.destinationUrl);
+    const address = await resolveWebhookAddress(destination.hostname, destination.protocol);
+    const result = await sendWebhookRequest(destination, address, JSON.parse(attempt.event.payload_json));
+    if (result.statusCode >= 200 && result.statusCode < 300) {
+      finishDeliveryAttempt(attempt, 'DELIVERED', result.statusCode);
+    } else {
+      finishDeliveryAttempt(attempt, 'FAILED', result.statusCode, 'WEBHOOK_NON_2XX', `Receiver returned HTTP ${result.statusCode || 'unknown'}.`);
+    }
+  } catch (error) {
+    const outcome = error?.message === 'WEBHOOK_TIMEOUT' || error?.code === 'WEBHOOK_TIMEOUT' ? 'UNKNOWN' : 'FAILED';
+    const code = outcome === 'UNKNOWN' ? 'WEBHOOK_TIMEOUT'
+      : ['WEBHOOK_DNS_TIMEOUT', 'WEBHOOK_DNS_FAILED', 'WEBHOOK_UNSAFE_DESTINATION'].includes(error?.message)
+        ? error.message : error?.code === 'DNS_TIMEOUT' ? 'WEBHOOK_DNS_TIMEOUT' : error?.code || 'WEBHOOK_REQUEST_FAILED';
+    const message = outcome === 'UNKNOWN' ? 'The request timed out; the receiver may still have accepted it.'
+      : code === 'WEBHOOK_UNSAFE_DESTINATION' ? 'Destination resolved to a non-public address.'
+        : code === 'WEBHOOK_DNS_TIMEOUT' ? 'Destination DNS lookup timed out.'
+          : code === 'WEBHOOK_DNS_FAILED' ? 'Destination DNS lookup failed.'
+            : 'Webhook request failed before a successful response was received.';
+    finishDeliveryAttempt(attempt, outcome, null, code, message);
+  }
+}
+
+function publicDeliveryEvent(event) {
+  return {
+    event_id: event.event_id,
+    event_type: event.event_type,
+    status: event.event_status,
+    created_at: event.created_at,
+    updated_at: event.updated_at,
+    retryable: !['delivered', 'in_progress'].includes(event.event_status),
+    attempts: listDeliveryAttempts.all(event.event_id).map((attempt) => ({
+      attempt_number: attempt.attempt_number,
+      started_at: attempt.started_at,
+      completed_at: attempt.completed_at,
+      outcome: attempt.outcome,
+      http_status: attempt.http_status,
+      error_code: attempt.error_code,
+      error_message: attempt.error_message,
+    })),
+  };
+}
+
+function deliveryEventsFor(leadId) {
+  return listDeliveryEvents.all(leadId).map(publicDeliveryEvent);
+}
+
+function recoverInterruptedDeliveries() {
+  const now = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const inProgress = db.prepare("SELECT attempt_id, event_id FROM delivery_attempts WHERE outcome = 'IN_PROGRESS'").all();
+    const markAttempt = db.prepare(`UPDATE delivery_attempts SET completed_at = ?, outcome = 'UNKNOWN', error_code = 'PROCESS_RESTARTED',
+      error_message = 'The server restarted during delivery; receiver acceptance is unknown.' WHERE attempt_id = ? AND outcome = 'IN_PROGRESS'`);
+    const markEvent = db.prepare("UPDATE delivery_events SET event_status = 'unknown', updated_at = ? WHERE event_id = ? AND event_status = 'in_progress'");
+    for (const item of inProgress) { markAttempt.run(now, item.attempt_id); markEvent.run(now, item.event_id); }
+    const queued = db.prepare("SELECT event_id FROM delivery_events WHERE event_status = 'queued'").all();
+    for (const item of queued) {
+      const count = db.prepare('SELECT COUNT(*) AS count FROM delivery_attempts WHERE event_id = ?').get(item.event_id).count;
+      if (count) continue;
+      const attemptId = randomUUID();
+      insertDeliveryAttempt.run(attemptId, item.event_id, 1, now);
+      db.prepare(`UPDATE delivery_attempts SET completed_at = ?, outcome = 'SKIPPED', error_code = 'PROCESS_RESTARTED',
+        error_message = 'The server restarted before delivery started.' WHERE attempt_id = ?`).run(now, attemptId);
+      db.prepare("UPDATE delivery_events SET event_status = 'skipped', updated_at = ? WHERE event_id = ?").run(now, item.event_id);
+    }
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+}
+
 function routingTestEnrichment(extracted) {
   if (ROUTING_TEST_MODE !== 'fixed') return null;
   const emailDomainValue = emailDomain(extracted.email);
@@ -722,10 +960,55 @@ function routeLead({ rawText, extractionState, extracted, enrichment }) {
   return { status: 'NEEDS_REVIEW', routing_reason: 'business_verification_unconfirmed' };
 }
 
+function webhookEventPayload(record, eventId, eventType, occurredAt) {
+  const lead = publicLead(record);
+  return {
+    event_id: eventId,
+    event_type: eventType,
+    occurred_at: occurredAt,
+    lead: {
+      lead_id: record.lead_id,
+      source: record.source,
+      created_at: record.created_at,
+      raw_text: record.raw_text,
+      status: lead.status,
+      routing_reason: lead.routing_reason,
+      extracted: lead.extracted,
+      original_extracted: lead.original_extracted,
+      enrichment: lead.enrichment,
+      original_enrichment: lead.original_enrichment,
+      enrichment_stale: lead.enrichment_stale,
+      extraction_state: lead.extraction_state,
+      enrichment_state: lead.enrichment_state,
+    },
+  };
+}
+
+function insertOutboundEvent(record, eventType) {
+  const eventId = randomUUID();
+  const occurredAt = new Date().toISOString();
+  insertDeliveryEvent.run(eventId, record.lead_id, eventType,
+    JSON.stringify(webhookEventPayload(record, eventId, eventType, occurredAt)), occurredAt, occurredAt);
+  return eventId;
+}
+
 function persistRouting(record, extractionState, extracted, enrichment) {
   const route = routeLead({ rawText: record.raw_text, extractionState, extracted, enrichment });
   const routedAt = new Date().toISOString();
-  storeRouting.run(route.status, route.status, route.routing_reason, routedAt, record.lead_id);
+  let deliveryEventId = null;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    storeRouting.run(route.status, route.status, route.routing_reason, routedAt, record.lead_id);
+    if (route.status === 'AUTO_QUALIFIED') {
+      const current = findLeadById.get(record.lead_id);
+      deliveryEventId = insertOutboundEvent(current, 'lead.auto_qualified');
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  return deliveryEventId;
 }
 
 async function simulatedProvider(rawText, signal) {
@@ -832,7 +1115,10 @@ async function intakeLead(input) {
       enrichment_skipped: [{ check: 'all', code: 'EXTRACTION_FAILED', reason: 'Enrichment requires a successful extraction.' }],
     };
     storeEnrichment.run('skipped', JSON.stringify(skipped), failedAt, record.lead_id);
-    persistRouting(record, 'failed', null, skipped);
+    const deliveryEventId = persistRouting(record, 'failed', null, skipped);
+    if (deliveryEventId) {
+      try { await attemptWebhookDelivery(deliveryEventId); } catch { /* delivery state is recorded separately from lead intake */ }
+    }
     return { ...findLeadById.get(record.lead_id), duplicate: false };
   }
 
@@ -854,7 +1140,10 @@ async function intakeLead(input) {
   }
   const enrichmentState = enrichment.enrichment_errors.some((item) => item.kind === 'network') ? 'partial' : 'complete';
   storeEnrichment.run(enrichmentState, JSON.stringify(enrichment), new Date().toISOString(), record.lead_id);
-  persistRouting(record, 'complete', extracted, enrichment);
+  const deliveryEventId = persistRouting(record, 'complete', extracted, enrichment);
+  if (deliveryEventId) {
+    try { await attemptWebhookDelivery(deliveryEventId); } catch { /* delivery state is recorded separately from lead intake */ }
+  }
   return { ...findLeadById.get(record.lead_id), duplicate: false };
 }
 
@@ -1204,9 +1493,13 @@ function reviewLead(leadId, payload) {
       current.routing_status || current.status, current.routing_reason,
       JSON.stringify(fieldChanges), reviewNote || null
     );
+    let deliveryEventId = null;
+    if (payload.decision === 'APPROVED') {
+      deliveryEventId = insertOutboundEvent(findLeadById.get(leadId), 'lead.approved');
+    }
     db.exec('COMMIT');
     transactionStarted = false;
-    return findLeadById.get(leadId);
+    return { record: findLeadById.get(leadId), delivery_event_id: deliveryEventId };
   } catch (error) {
     if (transactionStarted) db.exec('ROLLBACK');
     throw error;
@@ -1266,6 +1559,72 @@ function serveStatic(res, pathname) {
 const server = http.createServer(async (req, res) => {
   const requestUrl = new URL(req.url, 'http://localhost');
   const pathname = requestUrl.pathname;
+  if (WEBHOOK_TEST_RECEIVER && req.method === 'GET' && pathname === '/__test/webhook-received') {
+    return sendJson(res, 200, { received: testWebhookReceived });
+  }
+  if (WEBHOOK_TEST_RECEIVER && req.method === 'POST' && pathname === '/__test/webhook-receiver') {
+    try {
+      const body = await readBody(req, MAX_JSON_BYTES);
+      const payload = JSON.parse(body);
+      testWebhookReceived.push(payload);
+      if (testWebhookHangCount > 0) {
+        testWebhookHangCount -= 1;
+        setTimeout(() => {
+          if (!res.destroyed) sendJson(res, 200, { received: true });
+        }, WEBHOOK_TIMEOUT_MS * 3);
+        return;
+      }
+      if (testWebhookFailureCount > 0) {
+        testWebhookFailureCount -= 1;
+        return sendJson(res, 503, { accepted_for_test: true });
+      }
+      return sendJson(res, 200, { received: true });
+    } catch {
+      return fail(res, 400, 'TEST_RECEIVER_BAD_REQUEST', 'Test receiver request was invalid.');
+    }
+  }
+  if (req.method === 'GET' && pathname === '/api/webhook-settings') {
+    const configured = Boolean(findWebhookSettings.get()?.destination_url);
+    return sendJson(res, 200, { configured });
+  }
+  if (req.method === 'POST' && pathname === '/api/webhook-settings') {
+    try {
+      if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+        throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json.');
+      }
+      const body = await readBody(req, MAX_JSON_BYTES);
+      let payload;
+      try { payload = JSON.parse(body); }
+      catch { throw new HttpError(400, 'MALFORMED_JSON', 'Request body must contain valid JSON.'); }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Object.hasOwn(payload, 'destination_url')) {
+        throw new HttpError(400, 'INVALID_WEBHOOK_SETTINGS', 'Provide destination_url as a URL or null to clear the destination.');
+      }
+      let destinationUrl = null;
+      if (payload.destination_url !== null && !(typeof payload.destination_url === 'string' && !payload.destination_url.trim())) {
+        const destination = validateWebhookDestination(payload.destination_url);
+        destinationUrl = destination.href;
+      }
+      saveWebhookSettings.run(destinationUrl, new Date().toISOString());
+      return sendJson(res, 200, { configured: Boolean(destinationUrl) });
+    } catch (error) {
+      if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
+      console.error('Webhook settings update failed.');
+      return fail(res, 503, 'WEBHOOK_SETTINGS_FAILED', 'Webhook settings could not be saved.');
+    }
+  }
+  const retryMatch = pathname.match(/^\/api\/webhook-events\/([^/]+)\/retry$/);
+  if (req.method === 'POST' && retryMatch) {
+    try {
+      const eventId = decodeURIComponent(retryMatch[1]);
+      await attemptWebhookDelivery(eventId);
+      const event = findDeliveryEvent.get(eventId);
+      return sendJson(res, 200, publicDeliveryEvent(event));
+    } catch (error) {
+      if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
+      console.error('Webhook retry failed.');
+      return fail(res, 503, 'WEBHOOK_RETRY_FAILED', 'Webhook retry could not be recorded.');
+    }
+  }
   if (req.method === 'GET' && pathname === '/api/leads') {
     try {
       const filter = normalizeLeadFilter(requestUrl.searchParams.get('filter') || 'all');
@@ -1306,8 +1665,12 @@ const server = http.createServer(async (req, res) => {
       let payload;
       try { payload = JSON.parse(body); }
       catch { throw new HttpError(400, 'MALFORMED_JSON', 'Request body must contain valid JSON.'); }
-      const record = reviewLead(leadId, payload);
-      return sendJson(res, 200, { ...publicLead(record), raw_text: record.raw_text, audit_events: auditEventsFor(record.lead_id) });
+      const review = reviewLead(leadId, payload);
+      if (review.delivery_event_id) {
+        try { await attemptWebhookDelivery(review.delivery_event_id); } catch { /* the committed review remains valid if delivery state needs recovery */ }
+      }
+      const record = findLeadById.get(leadId);
+      return sendJson(res, 200, { ...publicLead(record), raw_text: record.raw_text, audit_events: auditEventsFor(record.lead_id), delivery_events: deliveryEventsFor(record.lead_id) });
     } catch (error) {
       if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
       console.error('Review decision failed:', error.message);
@@ -1320,7 +1683,7 @@ const server = http.createServer(async (req, res) => {
       const leadId = decodeURIComponent(leadMatch[1]);
       const record = findLeadById.get(leadId);
       if (!record) throw new HttpError(404, 'LEAD_NOT_FOUND', 'Lead was not found.');
-      return sendJson(res, 200, { ...publicLead(record), raw_text: record.raw_text, audit_events: auditEventsFor(record.lead_id) });
+      return sendJson(res, 200, { ...publicLead(record), raw_text: record.raw_text, audit_events: auditEventsFor(record.lead_id), delivery_events: deliveryEventsFor(record.lead_id) });
     } catch (error) {
       if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
       console.error('Lead detail failed:', error.message);
@@ -1432,6 +1795,7 @@ async function handleListenError(error) {
 }
 
 server.on('error', (error) => { void handleListenError(error); });
+recoverInterruptedDeliveries();
 server.listen(PORT, '0.0.0.0', () => console.log(`CSX intake listening on http://localhost:${PORT}`));
 
 function shutdown() {
