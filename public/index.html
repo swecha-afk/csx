@@ -3,112 +3,112 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Save messy inbound leads for later triage.">
-  <title>ChiSquareX | Lead intake</title>
-  <link rel="stylesheet" href="/styles.css">
-  <script src="/app.js" defer></script>
+  <meta name="description" content="Review, route, and manage inbound leads.">
+  <title>ChiSquareX | Lead Triage</title>
+  <link rel="stylesheet" href="/styles.css?v=triage-redesign-2">
+  <script src="/app.js?v=triage-redesign-2" defer></script>
 </head>
 <body>
-  <main class="shell">
-    <header class="page-header">
-      <p class="eyebrow">CHISQUAREX · INTAKE</p>
-      <h1>Lead intake</h1>
-      <p class="intro">Save an inquiry, review the lead queue, or import a CSV. New leads are extracted, enriched, and routed automatically.</p>
-    </header>
+  <header class="topbar">
+    <a class="brand" href="#inbox" aria-label="ChiSquareX Lead Triage home">
+      <span class="brand-mark" aria-hidden="true">C</span>
+      <span>ChiSquareX <small>Lead Triage</small></span>
+    </a>
+    <nav class="main-nav" role="tablist" aria-label="Main views">
+      <button id="nav-inbox" class="nav-link active" type="button" role="tab" aria-selected="true" aria-controls="view-inbox" data-view="inbox">Inbox</button>
+      <button id="nav-add" class="nav-link" type="button" role="tab" aria-selected="false" aria-controls="view-add" tabindex="-1" data-view="add">Add Leads</button>
+      <button id="nav-settings" class="nav-link" type="button" role="tab" aria-selected="false" aria-controls="view-settings" tabindex="-1" data-view="settings">Settings</button>
+    </nav>
+    <span class="topbar-caption">Lead operations</span>
+  </header>
 
-    <section class="panel dashboard-panel" aria-labelledby="dashboard-heading">
-      <div class="section-heading">
-        <div><p class="eyebrow">LEAD QUEUE</p><h2 id="dashboard-heading">Review dashboard</h2></div>
-        <button id="export-leads" class="secondary" type="button">Export to CSV</button>
+  <main class="workspace">
+    <section id="view-inbox" class="view active" role="tabpanel" aria-labelledby="nav-inbox" tabindex="0">
+      <div class="view-heading inbox-heading">
+        <div><p class="eyebrow">LEAD OPERATIONS</p><h1>Lead Inbox</h1><p class="intro">Review incoming leads and see why each one was routed.</p></div>
+        <button id="open-add-leads" class="primary" type="button">+ Add Leads</button>
       </div>
-      <div class="filter-bar" role="group" aria-label="Filter leads by status">
-        <button type="button" class="filter-button active" data-filter="all" aria-pressed="true">All</button>
-        <button type="button" class="filter-button" data-filter="auto-qualified" aria-pressed="false">Auto-Qualified</button>
-        <button type="button" class="filter-button" data-filter="needs-review" aria-pressed="false">Needs Review</button>
-        <button type="button" class="filter-button" data-filter="approved" aria-pressed="false">Approved</button>
-        <button type="button" class="filter-button" data-filter="rejected" aria-pressed="false">Rejected</button>
-      </div>
-      <p id="lead-list-status" class="hint" role="status" aria-live="polite">Loading leads…</p>
-      <div class="table-wrap">
-        <table id="lead-list">
-          <thead><tr><th>Lead</th><th>Source</th><th>Created</th><th>Status</th><th>Reason</th></tr></thead>
-          <tbody></tbody>
-        </table>
-      </div>
-      <section id="lead-detail" class="lead-detail" aria-labelledby="detail-heading" hidden>
-        <button id="back-to-list" class="back-button" type="button">← Back to list</button>
-        <h3 id="detail-heading">Lead details</h3>
-        <p id="detail-status" class="detail-status"></p>
-        <div class="detail-grid">
-          <section class="detail-card"><h4>Original message</h4><dl id="detail-metadata"></dl><pre id="detail-raw"></pre></section>
-          <section class="detail-card"><h4>Extraction</h4><p id="detail-extraction-state"></p><pre id="detail-original-extraction"></pre><p class="hint">Original extraction is retained as audit evidence.</p><pre id="detail-current-extraction"></pre></section>
-          <section class="detail-card"><h4>Email and website checks</h4><p id="detail-enrichment"></p><pre id="detail-original-enrichment"></pre></section>
-          <section class="detail-card"><h4>Original routing</h4><dl id="detail-routing"></dl></section>
-          <section class="detail-card delivery-card"><h4>Outbound webhook delivery</h4><div id="detail-deliveries"></div></section>
-          <section class="detail-card audit-card"><h4>Audit trail</h4><div id="detail-audit"></div></section>
+
+      <section class="panel inbox-panel" aria-label="Lead inbox">
+        <div class="inbox-toolbar">
+          <div class="filter-bar" role="group" aria-label="Filter leads by status">
+            <button type="button" class="filter-button active" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-button" data-filter="auto-qualified" aria-pressed="false">Auto-Qualified</button>
+            <button type="button" class="filter-button" data-filter="needs-review" aria-pressed="false">Needs Review</button>
+            <button type="button" class="filter-button" data-filter="approved" aria-pressed="false">Approved</button>
+            <button type="button" class="filter-button" data-filter="rejected" aria-pressed="false">Rejected</button>
+          </div>
+          <button id="export-leads" class="secondary export-button" type="button">Export CSV <span id="export-filter-label">· All</span></button>
         </div>
-        <section id="review-area" class="review-area" hidden>
-          <h4>Review this lead</h4>
-          <p class="hint">Edits do not change the original message or original extraction. Changing the email or company domain marks the existing verification as stale.</p>
-          <form id="review-form">
-            <div id="review-fields" class="review-fields"></div>
-            <label for="review-note">Review note (optional)</label>
-            <textarea id="review-note" rows="2" maxlength="1000"></textarea>
-            <div class="review-actions"><button class="primary approve-button" type="submit" data-decision="APPROVED">Approve</button><button class="secondary reject-button" type="submit" data-decision="REJECTED">Reject</button></div>
-          </form>
-          <p id="review-result" class="result" role="status" aria-live="polite"></p>
-        </section>
+        <p id="lead-list-status" class="list-status" role="status" aria-live="polite">Loading leads…</p>
+        <div id="lead-list-empty" class="empty-state" hidden>
+          <div class="empty-icon" aria-hidden="true">⌕</div>
+          <h2 id="lead-list-empty-heading">No leads yet</h2>
+          <p id="lead-list-empty-copy">Add a sample lead to see it appear in your inbox.</p>
+          <button id="empty-add-leads" class="primary" type="button">+ Add Leads</button>
+          <button id="empty-show-all" class="text-button" type="button" hidden>Show all leads</button>
+          <button id="retry-lead-list" class="text-button" type="button" hidden>Try again</button>
+        </div>
+        <div class="table-wrap">
+          <table id="lead-list">
+            <thead><tr><th>Lead</th><th>Source</th><th>Status</th><th>Received</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </section>
     </section>
 
-    <section class="panel" aria-labelledby="outbound-settings-heading">
-      <div class="section-heading">
-        <div><p class="eyebrow">OUTBOUND DELIVERY</p><h2 id="outbound-settings-heading">Webhook settings</h2></div>
-        <span class="step-label">HTTPS</span>
+    <section id="view-add" class="view" role="tabpanel" aria-labelledby="nav-add" tabindex="0" hidden>
+      <div class="view-heading">
+        <div><p class="eyebrow">INTAKE</p><h1>Add Leads</h1><p class="intro">Process one inquiry, upload a batch, or connect an external system.</p></div>
       </div>
-      <p class="section-copy">Save a public HTTPS receiver for newly Auto-Qualified or Approved leads. The destination stays on the server and is never included in lead responses or logs.</p>
-      <form id="webhook-settings-form">
-        <label for="webhook-destination">Destination URL</label>
-        <input id="webhook-destination" name="destination_url" type="url" maxlength="2048" autocomplete="off" placeholder="https://receiver.example/webhook">
-        <div class="review-actions"><button class="secondary" id="clear-webhook-settings" type="button">Clear destination</button><button class="primary" type="submit">Save destination</button></div>
-      </form>
-      <p id="webhook-settings-status" class="result" role="status" aria-live="polite"></p>
-      <p class="hint">A timeout can happen after the receiver accepted a request. Retrying may deliver a duplicate; receivers should deduplicate by event ID.</p>
-    </section>
+      <div class="panel add-panel">
+        <div class="subnav" role="tablist" aria-label="Lead intake method">
+          <button id="add-tab-single" class="subnav-link active" type="button" role="tab" aria-selected="true" aria-controls="single-tab" data-add-tab="single">Single Lead</button>
+          <button id="add-tab-csv" class="subnav-link" type="button" role="tab" aria-selected="false" aria-controls="csv-tab" tabindex="-1" data-add-tab="csv">CSV Upload</button>
+          <button id="add-tab-inbound" class="subnav-link" type="button" role="tab" aria-selected="false" aria-controls="inbound-tab" data-add-tab="inbound" tabindex="-1">Inbound Webhook</button>
+        </div>
 
-    <section class="panel" aria-labelledby="single-heading">
-      <div class="section-heading">
-        <div><p class="eyebrow">ONE LEAD</p><h2 id="single-heading">Capture an inquiry</h2></div>
-        <span class="step-label">01</span>
-      </div>
-      <div class="presets" aria-label="Sample lead presets">
-        <button class="preset" type="button" data-preset="freight">FreightPulse intro</button>
-        <button class="preset" type="button" data-preset="robotics">Northstar workflow</button>
-        <button class="preset" type="button" data-preset="support">Billing support</button>
-      </div>
-      <form id="lead-form">
-        <label for="source">Source</label>
-        <select id="source" name="source" required>
-          <option value="email">Email</option><option value="form">Form</option><option value="dm">DM</option><option value="transcript">Transcript</option>
-        </select>
-        <label for="raw-text">Original message</label>
-        <textarea id="raw-text" name="raw_text" rows="7" maxlength="100000" placeholder="Paste the full inquiry as received…" required></textarea>
-        <div class="form-footer"><span class="hint">Original text is saved as entered.</span><button class="primary" type="submit">Save lead <span aria-hidden="true">→</span></button></div>
-      </form>
-      <div id="single-result" class="result" role="status" aria-live="polite"></div>
-    </section>
+        <section id="single-tab" class="intake-tab" role="tabpanel" aria-labelledby="add-tab-single">
+          <div class="tab-heading"><p class="eyebrow">SINGLE INTAKE</p><h2>Process a lead</h2><p>Paste the original inquiry. Extraction and routing run automatically.</p></div>
+          <div class="presets" aria-label="Sample lead presets">
+            <span class="presets-label">Try a sample</span>
+            <button class="preset" type="button" data-preset="freight">FreightPulse intro</button>
+            <button class="preset" type="button" data-preset="robotics">Northstar workflow</button>
+            <button class="preset" type="button" data-preset="support">Billing support</button>
+          </div>
+          <form id="lead-form">
+            <div class="form-grid">
+              <div><label for="source">Source</label><select id="source" name="source" required><option value="email">Email</option><option value="form">Form</option><option value="dm">DM</option><option value="transcript">Transcript</option></select></div>
+            </div>
+            <label for="raw-text">Original message</label>
+            <textarea id="raw-text" name="raw_text" rows="7" maxlength="100000" placeholder="Paste the full inquiry as received…" required></textarea>
+            <div class="form-footer"><span class="hint">Original text is saved as entered.</span><button id="process-lead" class="primary" type="submit">Process Lead <span aria-hidden="true">→</span></button></div>
+          </form>
+          <div class="single-outcome" aria-live="polite">
+            <div id="single-result" class="result" role="status"></div>
+            <button id="single-view-lead" class="text-button" type="button" hidden>View Lead →</button>
+          </div>
+        </section>
 
-    <section class="panel webhook-panel" aria-labelledby="webhook-heading">
-      <div class="section-heading">
-        <div><p class="eyebrow">PUBLIC API</p><h2 id="webhook-heading">Inbound webhook</h2></div>
-        <span class="step-label">POST</span>
-      </div>
-      <p class="section-copy">External systems can send JSON to this endpoint without login or a browser session.</p>
-      <div class="endpoint-line"><span>Endpoint</span><code id="webhook-url"></code></div>
-      <div class="command-heading"><span>PowerShell example</span><button id="copy-webhook-command" class="copy-button" type="button">Copy command</button></div>
-      <pre class="command-block"><code id="webhook-command"></code></pre>
-      <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
-      <div class="response-example"><span>New message · 201 Created</span><pre><code>{
+        <section id="csv-tab" class="intake-tab" role="tabpanel" aria-labelledby="add-tab-csv" hidden>
+          <div class="tab-heading"><p class="eyebrow">BATCH INTAKE</p><h2>Upload a CSV</h2><p>Rows are processed sequentially through the same lead pipeline.</p></div>
+          <div class="csv-requirements"><strong>CSV requirements</strong><span><code>source</code> and <code>raw_text</code> headers required · <code>external_id</code> optional</span><span>Maximum 2 MiB · 500 rows · quoted commas and multiline text supported</span></div>
+          <label class="file-picker" for="csv-file"><span class="file-icon" aria-hidden="true">↑</span><span><strong>Choose a CSV file</strong><small id="file-name">No file selected</small></span><input id="csv-file" type="file" accept=".csv,text/csv"></label>
+          <button id="upload-csv" class="primary upload-button" type="button" disabled>Start CSV upload</button>
+          <div id="bulk-summary" class="result" role="status" aria-live="polite"></div>
+          <div id="bulk-progress" class="progress-track" role="progressbar" aria-label="CSV batch progress" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" hidden><span></span></div>
+          <div class="table-wrap batch-table-wrap"><table id="bulk-results" hidden><thead><tr><th>CSV line</th><th>Result</th><th>Lead ID / processing details</th></tr></thead><tbody></tbody></table></div>
+        </section>
+
+        <section id="inbound-tab" class="intake-tab" role="tabpanel" aria-labelledby="add-tab-inbound" hidden>
+          <div class="tab-heading"><p class="eyebrow">INBOUND CONNECTION</p><h2>Inbound Webhook</h2><p>External systems send JSON here to create a lead. This endpoint accepts requests without login.</p></div>
+          <div class="endpoint-line"><span>POST endpoint</span><code id="webhook-url"></code></div>
+          <div class="command-heading"><span>PowerShell example</span><button id="copy-webhook-command" class="copy-button" type="button">Copy command</button></div>
+          <pre class="command-block"><code id="webhook-command"></code></pre>
+          <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
+          <div class="response-grid">
+            <div class="response-example"><span>New lead · 201 Created</span><pre><code>{
   "lead_id": "&lt;generated-lead-id&gt;",
   "source": "form",
   "duplicate": false,
@@ -119,7 +119,7 @@
   "extracted": "&lt;validated extraction object&gt;",
   "enrichment": "&lt;stored enrichment object&gt;"
 }</code></pre></div>
-      <div class="response-example duplicate-response"><span>Matching message · 200 OK</span><pre><code>{
+            <div class="response-example duplicate-response"><span>Duplicate · 200 OK</span><pre><code>{
   "lead_id": "&lt;existing-lead-id&gt;",
   "source": "email",
   "duplicate": true,
@@ -128,22 +128,56 @@
   "routing_reason": "sales_verified_business_mx",
   "routing_state": "complete"
 }</code></pre></div>
-    </section>
-
-    <section class="panel" aria-labelledby="bulk-heading">
-      <div class="section-heading">
-        <div><p class="eyebrow">BATCH INTAKE</p><h2 id="bulk-heading">Import a CSV</h2></div>
-        <span class="step-label">02</span>
+          </div>
+        </section>
       </div>
-      <p class="section-copy">Include <code>source</code> and <code>raw_text</code> columns. <code>external_id</code> is optional. Up to 2 MB and 500 rows.</p>
-      <label class="file-picker" for="csv-file"><span class="file-icon" aria-hidden="true">↑</span><span><strong>Choose a CSV file</strong><small id="file-name">Quoted commas and multiline text are supported.</small></span><input id="csv-file" type="file" accept=".csv,text/csv"></label>
-      <button id="upload-csv" class="secondary" type="button" disabled>Save CSV rows</button>
-      <div id="bulk-summary" class="result" role="status" aria-live="polite"></div>
-      <div id="bulk-progress" class="progress-track" role="progressbar" aria-label="CSV batch progress" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" hidden><span></span></div>
-      <div class="table-wrap"><table id="bulk-results" hidden><thead><tr><th>CSV line</th><th>Result</th><th>Lead ID / error</th></tr></thead><tbody></tbody></table></div>
     </section>
 
-    <footer>Saved leads are stored locally by the backend database and survive restarts.</footer>
+    <section id="view-settings" class="view" role="tabpanel" aria-labelledby="nav-settings" tabindex="0" hidden>
+      <div class="view-heading"><div><p class="eyebrow">CONFIGURATION</p><h1>Settings</h1><p class="intro">Configure where qualified and approved leads are delivered.</p></div></div>
+      <section class="panel settings-panel" aria-labelledby="outbound-settings-heading">
+        <div class="settings-heading"><div class="settings-icon" aria-hidden="true">↗</div><div><p class="eyebrow">OUTBOUND DELIVERY</p><h2 id="outbound-settings-heading">Outbound Webhook</h2></div></div>
+        <p class="section-copy">New Auto-Qualified or Approved leads are sent to this public HTTPS destination. Delivery history and retry controls are available in each lead's details.</p>
+        <form id="webhook-settings-form">
+          <label for="webhook-destination">Destination URL</label>
+          <input id="webhook-destination" name="destination_url" type="url" maxlength="2048" autocomplete="off" placeholder="https://receiver.example/webhook">
+          <div class="review-actions"><button class="secondary" id="clear-webhook-settings" type="button">Clear destination</button><button id="save-webhook-settings" class="primary" type="submit">Save destination</button></div>
+        </form>
+        <p id="webhook-settings-status" class="result" role="status" aria-live="polite"></p>
+        <div class="security-note"><strong>Delivery note</strong><span>The destination remains on the server and is never shown in lead responses. If a timeout happens after a receiver accepts a request, retrying may deliver a duplicate; receivers should deduplicate by event ID.</span></div>
+      </section>
+    </section>
   </main>
+
+  <div id="detail-backdrop" class="detail-backdrop" hidden></div>
+  <aside id="lead-detail" class="lead-detail" role="dialog" aria-modal="true" aria-labelledby="detail-heading" aria-hidden="true" hidden>
+    <div class="detail-panel-header">
+      <button id="back-to-list" class="back-button" type="button"><span aria-hidden="true">←</span> Close details</button>
+      <span class="eyebrow">LEAD DETAILS</span>
+    </div>
+    <div class="detail-panel-body">
+      <h2 id="detail-heading">Lead details</h2>
+      <p id="detail-status" class="detail-status"></p>
+      <section id="review-area" class="review-area" hidden>
+        <h3>Review this lead</h3>
+        <p class="hint">Edits do not change the original message or extraction. Changing email or company domain makes existing verification stale.</p>
+        <form id="review-form">
+          <div id="review-fields" class="review-fields"></div>
+          <label for="review-note">Review note <span class="optional">(optional)</span></label>
+          <textarea id="review-note" rows="2" maxlength="1000"></textarea>
+          <div class="review-actions"><button class="primary approve-button" type="submit" data-decision="APPROVED">Approve</button><button class="secondary reject-button" type="submit" data-decision="REJECTED">Reject</button></div>
+        </form>
+        <p id="review-result" class="result" role="status" aria-live="polite"></p>
+      </section>
+      <div class="detail-sections">
+        <details class="detail-section" open><summary>Original message <span class="summary-chevron" aria-hidden="true"></span></summary><dl id="detail-metadata" class="detail-metadata"></dl><pre id="detail-raw" class="detail-pre"></pre></details>
+        <details class="detail-section"><summary>Extracted fields <span class="summary-chevron" aria-hidden="true"></span></summary><p id="detail-extraction-state" class="detail-status"></p><h4>Original extraction</h4><pre id="detail-original-extraction" class="detail-pre json-view"></pre><p class="hint">Original extraction and routing evidence are retained after review.</p><h4>Current reviewed fields</h4><pre id="detail-current-extraction" class="detail-pre json-view"></pre></details>
+        <details class="detail-section"><summary>Domain and website verification <span class="summary-chevron" aria-hidden="true"></span></summary><p id="detail-enrichment" class="detail-status"></p><h4>Original verification evidence</h4><pre id="detail-original-enrichment" class="detail-pre json-view"></pre></details>
+        <details class="detail-section"><summary>Original routing <span class="summary-chevron" aria-hidden="true"></span></summary><dl id="detail-routing" class="detail-metadata"></dl></details>
+        <details class="detail-section"><summary>Review history <span class="summary-chevron" aria-hidden="true"></span></summary><div id="detail-audit"></div></details>
+        <details class="detail-section"><summary>Webhook attempts <span class="summary-chevron" aria-hidden="true"></span></summary><div id="detail-deliveries"></div></details>
+      </div>
+    </div>
+  </aside>
 </body>
 </html>
