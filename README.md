@@ -79,7 +79,7 @@ Deduplication matches `raw_text` after normalizing CRLF/CR line endings to LF an
 
 ## CSV
 
-Upload a UTF-8 `.csv` file with `source,raw_text` headers and optional `external_id`. Quoted commas and newlines are supported. Limits: 2 MiB and 500 data rows. Rows are saved sequentially. Results identify saved, duplicate, and invalid rows; validation errors remain isolated per row. If malformed quoting makes later boundaries ambiguous, complete earlier records are processed and later content is reported as unrecoverable.
+Upload a UTF-8 `.csv` file with `source,raw_text` headers and optional `external_id`. Quoted commas and newlines are supported. Limits: 2 MiB and 500 data rows. The upload validates its header and limits, persists a batch and all parsed row states, then returns `202` with `batch_id`; the browser polls `GET /api/bulk-ingest/{batch_id}` and restores the active batch after refresh. Up to two batches run concurrently, with rows sequential within each batch. CSV, form, and inbound API extraction calls all use the same FIFO Gemini queue, paced by `GEMINI_MIN_INTERVAL_MS` (default 4000 ms, including retries). Gemini `Retry-After` is honored up to 30 seconds within the one-retry budget. Completed row results are persisted. On restart, unfinished rows are marked interrupted. If an interrupted row already has a fully completed canonical lead, its ID is reconciled; otherwise it remains visibly interrupted with any saved lead ID, while queued rows resume. If malformed quoting makes later boundaries ambiguous, complete earlier records are processed and the parser error is visible as an invalid row. Each row separately reports CSV validation errors or saved lead extraction/enrichment outcomes.
 
 ## Verification commands
 
@@ -89,9 +89,9 @@ With the server running and `GEMINI_API_KEY` set, use a unique message so it cre
 curl.exe -s -X POST http://localhost:3000/api/ingest -H "Content-Type: application/json" --data-raw '{"source":"email","raw_text":"Hello, I am Maya at Acme Logistics. Email maya@acme.example. We have an $8k budget for a sales workflow."}'
 ```
 
-Try another unique message without an email or budget and confirm those values are `null` and both names appear in `extracted.missing_fields`. Repeat either exact message to confirm a `200` duplicate includes the same ID and extraction state. The CSV page shows each row's save/duplicate result and extraction outcome.
+Try another unique message without an email or budget and confirm those values are `null` and both names appear in `extracted.missing_fields`. Repeat either exact message to confirm a `200` duplicate includes the same ID and extraction state. Upload a 25–50 row CSV to observe asynchronous progress, per-line state, and completed-count reconciliation. Refresh during processing to confirm the browser resumes polling. Restart during processing to confirm completed results persist and in-flight work is recovered safely.
 
-The test-only simulators are available only when starting the server with `NODE_ENV=test`. `CSX_LLM_TEST_MODE` accepts `success`, `malformed`, `timeout`, `rate-limit`, `slow`, or `selective-malformed`; `CSX_ENRICHMENT_TEST_MODE` accepts `timeout-mx` or `timeout-website`; and `CSX_ROUTING_TEST_MODE=fixed` supplies deterministic enrichment outcomes for routing threshold checks. Do not use these settings in a production process. For example:
+The test-only simulators are available only when starting the server with `NODE_ENV=test`. `CSX_LLM_TEST_MODE` accepts `success`, `malformed`, `timeout`, `rate-limit`, `slow`, `selective-malformed`, or `selective-rate-limit` (`[TEST_RATE_LIMIT_ONCE]` returns one rate limit with a one-second retry delay; `[TEST_RATE_LIMIT_ALWAYS]` exhausts the bounded retry); `CSX_ENRICHMENT_TEST_MODE` accepts `timeout-mx` or `timeout-website`; and `CSX_ROUTING_TEST_MODE=fixed` supplies deterministic enrichment outcomes. The test-only `GET /__test/provider-calls` includes call timestamps and raw-text hashes to verify shared pacing. Do not use these settings in a production process. For example:
 
 ```powershell
 $env:NODE_ENV = "test"

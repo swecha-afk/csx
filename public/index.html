@@ -139,6 +139,7 @@
       <label class="file-picker" for="csv-file"><span class="file-icon" aria-hidden="true">↑</span><span><strong>Choose a CSV file</strong><small id="file-name">Quoted commas and multiline text are supported.</small></span><input id="csv-file" type="file" accept=".csv,text/csv"></label>
       <button id="upload-csv" class="secondary" type="button" disabled>Save CSV rows</button>
       <div id="bulk-summary" class="result" role="status" aria-live="polite"></div>
+      <div id="bulk-progress" class="progress-track" role="progressbar" aria-label="CSV batch progress" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" hidden><span></span></div>
       <div class="table-wrap"><table id="bulk-results" hidden><thead><tr><th>CSV line</th><th>Result</th><th>Lead ID / error</th></tr></thead><tbody></tbody></table></div>
     </section>
 

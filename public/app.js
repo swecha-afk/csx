@@ -14,6 +14,10 @@ const uploadButton = document.querySelector('#upload-csv');
 const bulkSummary = document.querySelector('#bulk-summary');
 const resultsTable = document.querySelector('#bulk-results');
 const resultsBody = resultsTable.querySelector('tbody');
+const bulkProgress = document.querySelector('#bulk-progress');
+const bulkProgressFill = bulkProgress.querySelector('span');
+const ACTIVE_CSV_BATCH_KEY = 'csx-active-csv-batch';
+let activeCsvBatchId = null;
 const webhookEndpoint = `${window.location.origin}/api/ingest`;
 const webhookUrl = document.querySelector('#webhook-url');
 const webhookCommand = document.querySelector('#webhook-command');
@@ -459,44 +463,94 @@ fileInput.addEventListener('change', () => {
   bulkSummary.textContent = '';
 });
 
+function renderCsvBatch(batch) {
+  const done = Number(batch.completed_rows || 0);
+  const total = Number(batch.total_rows || 0);
+  bulkProgress.hidden = false;
+  bulkProgress.setAttribute('aria-valuemax', String(total));
+  bulkProgress.setAttribute('aria-valuenow', String(done));
+  bulkProgressFill.style.width = `${total ? Math.min(100, done / total * 100) : 0}%`;
+  resultsBody.replaceChildren();
+  resultsTable.hidden = true;
+  for (const row of batch.rows || []) {
+    const tr = document.createElement('tr');
+    const line = document.createElement('td'); line.textContent = String(row.csv_line);
+    const status = document.createElement('td');
+    const statusLabels = { queued: 'Queued', processing: 'Processing', saved: 'Saved', duplicate: 'Duplicate', invalid: 'Invalid', failed: 'Processing failed', interrupted: 'Interrupted' };
+    status.textContent = statusLabels[row.status] || row.status;
+    const detail = document.createElement('td');
+    if (row.lead_id && row.lead) {
+      const lead = row.lead;
+      detail.textContent = `${row.status === 'duplicate' ? 'Existing lead' : 'Lead'} ${row.lead_id}. ${extractionLabel(lead)} ${enrichmentLabel(lead)} ${routingLabel(lead)}`;
+    } else if (row.error) {
+      detail.textContent = `${row.error.code?.startsWith('CSV_') || row.status === 'invalid' ? 'CSV validation' : 'Processing'}: ${row.error.message}`;
+    } else detail.textContent = row.status === 'queued' ? 'Waiting for a worker.' : row.status === 'processing' ? 'The shared intake pipeline is processing this row.' : 'No lead ID was recorded.';
+    tr.append(line, status, detail);
+    resultsBody.append(tr);
+  }
+  resultsTable.hidden = !(batch.rows || []).length;
+  const active = ['queued', 'processing'].includes(batch.status);
+  const recovery = batch.recovery_message ? ` Parser recovery: ${batch.recovery_message}` : '';
+  showResult(bulkSummary,
+    `${done} of ${total} rows complete · ${batch.saved_count} saved · ${batch.duplicate_count} duplicate · ${batch.invalid_count} invalid · ${batch.failed_count} processing failure(s)${batch.interrupted_count ? ` · ${batch.interrupted_count} interrupted` : ''}${recovery}${active ? ' · Processing continues in the background.' : ` · Batch ${batch.status}.`}`,
+    batch.invalid_count || batch.failed_count || batch.interrupted_count ? 'error' : active ? '' : 'success');
+  return active;
+}
+
+let pollingBatchId = null;
+let batchPollTimer = null;
+async function pollCsvBatch(batchId) {
+  activeCsvBatchId = batchId;
+  pollingBatchId = batchId;
+  try {
+    const response = await fetch(`/api/bulk-ingest/${encodeURIComponent(batchId)}`);
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status}).`);
+    const active = renderCsvBatch(body);
+    if (!active && pollingBatchId === batchId) {
+      pollingBatchId = null;
+      activeCsvBatchId = null;
+      localStorage.removeItem(ACTIVE_CSV_BATCH_KEY);
+      batchPollTimer = null;
+      return;
+    }
+    if (pollingBatchId === batchId) batchPollTimer = setTimeout(() => pollCsvBatch(batchId), 800);
+  } catch (error) {
+    showResult(bulkSummary, error.message || 'Could not load CSV batch status.', 'error');
+    pollingBatchId = null;
+    activeCsvBatchId = null;
+    batchPollTimer = null;
+  }
+}
+
 uploadButton.addEventListener('click', async () => {
   const file = fileInput.files?.[0];
   if (!file) return;
   uploadButton.disabled = true;
-  showResult(bulkSummary, 'Reading and saving rows sequentially…');
-  resultsBody.replaceChildren();
-  resultsTable.hidden = true;
+  showResult(bulkSummary, 'Validating the CSV and creating a batch…');
   try {
-    if (file.size > 2 * 1024 * 1024) throw new Error('CSV must be 2 MB or smaller.');
+    if (file.size > 2 * 1024 * 1024) throw new Error('CSV must be 2 MiB or smaller.');
     const response = await fetch('/api/bulk-ingest', {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/csv; charset=utf-8' },
-      body: await file.text(),
+      method: 'POST', headers: { 'Content-Type': 'text/csv; charset=utf-8' }, body: await file.text(),
     });
     const body = await response.json();
     if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status}).`);
-    for (const row of body.results) {
-      const tr = document.createElement('tr');
-      const line = document.createElement('td'); line.textContent = String(row.line);
-      const status = document.createElement('td');
-      status.textContent = row.status === 'duplicate' ? 'Duplicate' : row.status === 'saved' ? 'Saved' : 'Error';
-      const detail = document.createElement('td');
-      detail.textContent = row.lead_id
-        ? `${row.duplicate ? 'Existing lead' : 'Lead'} ${row.lead_id}. ${extractionLabel(row)} ${enrichmentLabel(row)} ${routingLabel(row)}`
-        : row.error?.message || 'Not recoverable';
-      tr.append(line, status, detail);
-      resultsBody.append(tr);
+    if (batchPollTimer) clearTimeout(batchPollTimer);
+    if (activeCsvBatchId) {
+      try {
+        const currentResponse = await fetch(`/api/bulk-ingest/${encodeURIComponent(activeCsvBatchId)}`);
+        const currentBatch = await currentResponse.json();
+        if (currentResponse.ok) renderCsvBatch(currentBatch);
+      } catch { /* the new accepted batch replaces the visible batch */ }
     }
-    resultsTable.hidden = false;
-    const recovery = body.recovery ? ` ${body.recovery}` : '';
-    showResult(
-      bulkSummary,
-      `${body.saved_count} saved · ${body.duplicate_count || 0} duplicate · ${body.error_count} error(s).${recovery}`,
-      body.error_count ? 'error' : 'success'
-    );
+    localStorage.setItem(ACTIVE_CSV_BATCH_KEY, body.batch_id);
+    await pollCsvBatch(body.batch_id);
   } catch (error) {
     showResult(bulkSummary, error.message || 'Could not import this CSV.', 'error');
   } finally {
     uploadButton.disabled = !fileInput.files?.length;
   }
 });
+
+const savedBatchId = localStorage.getItem(ACTIVE_CSV_BATCH_KEY);
+if (savedBatchId) void pollCsvBatch(savedBatchId);

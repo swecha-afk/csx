@@ -1,7 +1,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { Resolver } = require('node:dns').promises;
 const https = require('node:https');
@@ -16,13 +16,15 @@ const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_RAW_TEXT_CHARS = 100_000;
 const MAX_CSV_BYTES = 2 * 1024 * 1024;
 const MAX_CSV_ROWS = 500;
+const MAX_CSV_CONCURRENT_BATCHES = 2;
 const SOURCES = new Set(['email', 'form', 'dm', 'transcript']);
 const DEDUPE_SCHEMA_VERSION = 2;
-const CURRENT_SCHEMA_VERSION = 7;
+const CURRENT_SCHEMA_VERSION = 8;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
 const GEMINI_TIMEOUT_MS = readPositiveInteger(process.env.GEMINI_TIMEOUT_MS, 15000, 60000);
 const GEMINI_MIN_INTERVAL_MS = readNonNegativeInteger(process.env.GEMINI_MIN_INTERVAL_MS, 4000, 60000);
+const GEMINI_MAX_RETRY_AFTER_MS = 30000;
 const DNS_TIMEOUT_MS = readPositiveInteger(process.env.DNS_TIMEOUT_MS, 4000, 30000);
 const WEBSITE_TIMEOUT_MS = readPositiveInteger(process.env.WEBSITE_TIMEOUT_MS, 6000, 30000);
 const WEBSITE_MAX_BYTES = readPositiveInteger(process.env.WEBSITE_MAX_BYTES, 512 * 1024, 2 * 1024 * 1024);
@@ -135,6 +137,39 @@ db.exec(`
     error_message TEXT,
     UNIQUE (event_id, attempt_number)
   );
+  CREATE TABLE IF NOT EXISTS csv_batches (
+    batch_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    total_rows INTEGER NOT NULL,
+    completed_rows INTEGER NOT NULL DEFAULT 0,
+    saved_count INTEGER NOT NULL DEFAULT 0,
+    duplicate_count INTEGER NOT NULL DEFAULT 0,
+    invalid_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    interrupted_count INTEGER NOT NULL DEFAULT 0,
+    recovery_message TEXT
+  );
+  CREATE TABLE IF NOT EXISTS csv_batch_rows (
+    batch_id TEXT NOT NULL REFERENCES csv_batches(batch_id),
+    row_number INTEGER NOT NULL,
+    csv_line INTEGER NOT NULL,
+    row_kind TEXT NOT NULL DEFAULT 'data',
+    source TEXT,
+    raw_text TEXT,
+    external_id TEXT,
+    column_count INTEGER,
+    expected_columns INTEGER,
+    state TEXT NOT NULL,
+    lead_id TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (batch_id, row_number)
+  );
+  CREATE INDEX IF NOT EXISTS csv_batches_status_created_idx ON csv_batches(status, created_at);
+  CREATE INDEX IF NOT EXISTS csv_batch_rows_state_idx ON csv_batch_rows(batch_id, state, row_number);
 `);
 
 function normalizeRawText(rawText) {
@@ -264,6 +299,31 @@ const listDeliveryAttempts = db.prepare(`
   FROM delivery_attempts WHERE event_id = ? ORDER BY attempt_number ASC
 `);
 const listDeliveryEvents = db.prepare(`SELECT * FROM delivery_events WHERE lead_id = ? ORDER BY created_at ASC, rowid ASC`);
+const insertCsvBatch = db.prepare(`INSERT INTO csv_batches (batch_id, status, created_at, updated_at, total_rows, recovery_message)
+  VALUES (?, 'queued', ?, ?, ?, ?)`);
+const insertCsvBatchRow = db.prepare(`INSERT INTO csv_batch_rows (
+  batch_id, row_number, csv_line, row_kind, source, raw_text, external_id,
+  column_count, expected_columns, state, error_code, error_message, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`);
+const findCsvBatch = db.prepare('SELECT * FROM csv_batches WHERE batch_id = ?');
+const findCsvBatchRows = db.prepare('SELECT * FROM csv_batch_rows WHERE batch_id = ? ORDER BY row_number ASC');
+const claimCsvBatchRow = db.prepare(`UPDATE csv_batch_rows SET state = 'processing', updated_at = ?
+  WHERE batch_id = ? AND row_number = ? AND state = 'queued'`);
+const setCsvBatchStatus = db.prepare('UPDATE csv_batches SET status = ?, updated_at = ? WHERE batch_id = ?');
+const updateCsvBatchRow = db.prepare(`UPDATE csv_batch_rows SET state = ?, lead_id = COALESCE(?, lead_id), error_code = ?, error_message = ?, updated_at = ?
+  WHERE batch_id = ? AND row_number = ?`);
+const storeCsvLeadId = db.prepare("UPDATE csv_batch_rows SET lead_id = ?, updated_at = ? WHERE batch_id = ? AND row_number = ? AND state = 'processing'");
+const incrementCsvBatch = db.prepare(`UPDATE csv_batches SET
+  completed_rows = completed_rows + ?, saved_count = saved_count + ?, duplicate_count = duplicate_count + ?,
+  invalid_count = invalid_count + ?, failed_count = failed_count + ?, interrupted_count = interrupted_count + ?, updated_at = ?
+  WHERE batch_id = ?`);
+const listCsvBatchesForRecovery = db.prepare("SELECT * FROM csv_batches WHERE status IN ('queued', 'processing') ORDER BY created_at ASC");
+const markProcessingCsvRowsInterrupted = db.prepare("UPDATE csv_batch_rows SET state = 'interrupted', error_code = 'BATCH_RESTARTED', error_message = 'Backend restarted while this row was processing; it will be reconciled against saved leads.', updated_at = ? WHERE batch_id = ? AND state = 'processing'");
+const pendingCsvRows = db.prepare("SELECT * FROM csv_batch_rows WHERE batch_id = ? AND state = 'queued' ORDER BY row_number ASC");
+const findLeadForCsvRecovery = db.prepare('SELECT * FROM leads WHERE raw_text_key = ? AND dedupe_canonical = 1 LIMIT 1');
+const recoverCsvRow = db.prepare("UPDATE csv_batch_rows SET state = 'duplicate', lead_id = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE batch_id = ? AND row_number = ? AND state = 'interrupted'");
+const setInterruptedCsvLead = db.prepare("UPDATE csv_batch_rows SET lead_id = ?, updated_at = ? WHERE batch_id = ? AND row_number = ? AND state = 'interrupted'");
+const markCsvBatchInterrupted = db.prepare("UPDATE csv_batches SET status = 'interrupted', updated_at = ? WHERE batch_id = ?");
 let testWebhookReceived = [];
 let testWebhookFailureCount = Number(process.env.CSX_WEBHOOK_TEST_FAIL_COUNT || 0);
 let testWebhookHangCount = Number(process.env.CSX_WEBHOOK_TEST_HANG_COUNT || 0);
@@ -279,13 +339,16 @@ let providerQueue = Promise.resolve();
 let lastProviderCallAt = 0;
 let testProviderCallCount = 0;
 let testEnrichmentRunCount = 0;
+let testProviderCallTimes = [];
+const testRateLimitSeen = new Set();
 
 class ExtractionError extends Error {
-  constructor(code, message, retryable = false, invalidOutput = false) {
+  constructor(code, message, retryable = false, invalidOutput = false, retryAfterMs = 0) {
     super(message);
     this.code = code;
     this.retryable = retryable;
     this.invalidOutput = invalidOutput;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -1013,6 +1076,16 @@ function persistRouting(record, extractionState, extracted, enrichment) {
 
 async function simulatedProvider(rawText, signal) {
   testProviderCallCount += 1;
+  testProviderCallTimes.push({ at: Date.now(), raw_text_hash: createHash('sha256').update(rawText).digest('hex') });
+  if (LLM_TEST_MODE === 'selective-rate-limit' && rawText.includes('[TEST_RATE_LIMIT_ALWAYS]')) {
+    throw new ExtractionError('PROVIDER_RATE_LIMITED', 'The extraction provider is rate limiting requests.', true, false, 100);
+  }
+  if (LLM_TEST_MODE === 'selective-rate-limit' && rawText.includes('[TEST_RATE_LIMIT_ONCE]')) {
+    if (!testRateLimitSeen.has(rawText)) {
+      testRateLimitSeen.add(rawText);
+      throw new ExtractionError('PROVIDER_RATE_LIMITED', 'The extraction provider is rate limiting requests.', true, false, 1000);
+    }
+  }
   if (LLM_TEST_MODE === 'malformed' || (LLM_TEST_MODE === 'selective-malformed' && rawText.includes('[TEST_MALFORMED]'))) {
     return 'not-json';
   }
@@ -1057,7 +1130,16 @@ async function callGemini(rawText) {
         if (timedOut) throw new ExtractionError('PROVIDER_TIMEOUT', 'The extraction provider request timed out.', true);
         throw new ExtractionError('PROVIDER_UNAVAILABLE', 'The extraction provider could not be reached.', true);
       }
-      if (response.status === 429) throw new ExtractionError('PROVIDER_RATE_LIMITED', 'The extraction provider is rate limiting requests.', true);
+      if (response.status === 429) {
+        const header = response.headers.get('retry-after');
+        let retryAfterMs = 0;
+        if (header) {
+          const seconds = Number(header);
+          const retryAt = Number.isFinite(seconds) ? Date.now() + Math.max(0, seconds) * 1000 : Date.parse(header);
+          if (Number.isFinite(retryAt)) retryAfterMs = Math.min(GEMINI_MAX_RETRY_AFTER_MS, Math.max(0, retryAt - Date.now()));
+        }
+        throw new ExtractionError('PROVIDER_RATE_LIMITED', 'The extraction provider is rate limiting requests.', true, false, retryAfterMs);
+      }
       if (response.status === 408 || response.status >= 500) throw new ExtractionError('PROVIDER_UNAVAILABLE', 'The extraction provider is temporarily unavailable.', true);
       if (!response.ok) throw new ExtractionError('PROVIDER_REJECTED', 'The extraction provider rejected the request. Check the server configuration.', false);
       let body;
@@ -1076,9 +1158,9 @@ async function callGemini(rawText) {
   }
 }
 
-function enqueueProviderCall(rawText) {
+function enqueueProviderCall(rawText, retryAfterMs = 0) {
   const run = providerQueue.then(async () => {
-    const waitMs = Math.max(0, GEMINI_MIN_INTERVAL_MS - (Date.now() - lastProviderCallAt));
+    const waitMs = Math.max(retryAfterMs, GEMINI_MIN_INTERVAL_MS - (Date.now() - lastProviderCallAt));
     if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
     lastProviderCallAt = Date.now();
     return callGemini(rawText);
@@ -1090,7 +1172,7 @@ function enqueueProviderCall(rawText) {
 async function extractWithRetry(rawText) {
   let lastError;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    try { return await enqueueProviderCall(rawText); }
+    try { return await enqueueProviderCall(rawText, attempt ? lastError?.retryAfterMs || 0 : 0); }
     catch (error) {
       lastError = error instanceof ExtractionError ? error : new ExtractionError('EXTRACTION_FAILED', 'The lead could not be extracted.');
       if (attempt === 1 || !lastError.retryable && !lastError.invalidOutput) break;
@@ -1099,8 +1181,9 @@ async function extractWithRetry(rawText) {
   throw lastError;
 }
 
-async function intakeLead(input) {
+async function intakeLead(input, onPersist = null) {
   const record = persistLead(input);
+  if (typeof onPersist === 'function') onPersist(record);
   if (record.duplicate) return record;
   let extracted;
   try {
@@ -1375,6 +1458,123 @@ function validateCsvHeader(row) {
     throw new HttpError(400, 'CSV_HEADERS_INVALID', 'CSV headers must not contain duplicates.');
   }
   return normalized;
+}
+
+const csvBatchQueue = [];
+const queuedCsvBatches = new Set();
+let activeCsvBatches = 0;
+
+function enqueueCsvBatch(batchId) {
+  if (queuedCsvBatches.has(batchId)) return;
+  queuedCsvBatches.add(batchId);
+  csvBatchQueue.push(batchId);
+  setImmediate(runQueuedCsvBatches);
+}
+
+function updateCsvRowAndCounters(batchId, rowNumber, state, leadId, error, counters) {
+  const now = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const changed = updateCsvBatchRow.run(state, leadId, error?.code || null, error?.message || null, now, batchId, rowNumber);
+    if (!changed.changes) { db.exec('COMMIT'); return; }
+    incrementCsvBatch.run(1, counters.saved || 0, counters.duplicate || 0, counters.invalid || 0,
+      counters.failed || 0, counters.interrupted || 0, now, batchId);
+    db.exec('COMMIT');
+  } catch (failure) { db.exec('ROLLBACK'); throw failure; }
+}
+
+async function processCsvBatch(batchId) {
+  const initial = findCsvBatch.get(batchId);
+  if (!initial || !['queued', 'processing'].includes(initial.status)) return;
+  setCsvBatchStatus.run('processing', new Date().toISOString(), batchId);
+  for (const row of pendingCsvRows.all(batchId)) {
+    const now = new Date().toISOString();
+    if (!claimCsvBatchRow.run(now, batchId, row.row_number).changes) continue;
+    try {
+      if (row.row_kind === 'parse_error') {
+        updateCsvRowAndCounters(batchId, row.row_number, 'invalid', null,
+          { code: row.error_code || 'CSV_PARSE_ERROR', message: row.error_message || 'Malformed CSV record.' }, { invalid: 1 });
+        continue;
+      }
+      if (row.error_code) {
+        updateCsvRowAndCounters(batchId, row.row_number, 'invalid', null,
+          { code: row.error_code, message: row.error_message }, { invalid: 1 });
+        continue;
+      }
+      const record = await intakeLead(
+        { source: row.source, raw_text: row.raw_text, external_id: row.external_id },
+        (saved) => storeCsvLeadId.run(saved.lead_id, new Date().toISOString(), batchId, row.row_number)
+      );
+      updateCsvRowAndCounters(batchId, row.row_number, record.duplicate ? 'duplicate' : 'saved', record.lead_id, null,
+        record.duplicate ? { duplicate: 1 } : { saved: 1 });
+    } catch (error) {
+      const invalid = error instanceof HttpError;
+      const safe = invalid
+        ? { code: error.code, message: error.message }
+        : { code: error instanceof ExtractionError ? error.code : 'ROW_PROCESSING_FAILED', message: error instanceof ExtractionError ? error.message : 'The row could not be processed because of a server error.' };
+      updateCsvRowAndCounters(batchId, row.row_number, invalid ? 'invalid' : 'failed', null, safe,
+        invalid ? { invalid: 1 } : { failed: 1 });
+    }
+  }
+  const remaining = pendingCsvRows.all(batchId).length;
+  const currentRows = findCsvBatchRows.all(batchId);
+  const hasInterrupted = currentRows.some((row) => row.state === 'interrupted');
+  setCsvBatchStatus.run(remaining ? 'queued' : (hasInterrupted ? 'interrupted' : 'completed'), new Date().toISOString(), batchId);
+  if (remaining) enqueueCsvBatch(batchId);
+}
+
+function runQueuedCsvBatches() {
+  while (activeCsvBatches < MAX_CSV_CONCURRENT_BATCHES && csvBatchQueue.length) {
+    const batchId = csvBatchQueue.shift();
+    queuedCsvBatches.delete(batchId);
+    activeCsvBatches += 1;
+    processCsvBatch(batchId).catch((error) => {
+      console.error('CSV batch worker failed:', error.message);
+      try { setCsvBatchStatus.run('failed', new Date().toISOString(), batchId); } catch { /* database failure cannot be repaired here */ }
+    }).finally(() => {
+      activeCsvBatches -= 1;
+      if (csvBatchQueue.length) setImmediate(runQueuedCsvBatches);
+    });
+  }
+}
+
+function recoverCsvBatches() {
+  for (const batch of listCsvBatchesForRecovery.all()) {
+    const now = new Date().toISOString();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const processingRows = findCsvBatchRows.all(batch.batch_id).filter((row) => row.state === 'processing');
+      markProcessingCsvRowsInterrupted.run(now, batch.batch_id);
+      for (const row of processingRows) {
+        if (row.raw_text === null || row.row_kind !== 'data') continue;
+        const match = findLeadForCsvRecovery.get(normalizeRawText(row.raw_text));
+        if (!match) continue;
+        const pipelineComplete = ['complete', 'failed'].includes(match.extraction_state)
+          && ['complete', 'partial', 'skipped'].includes(match.enrichment_state)
+          && match.routing_state === 'complete';
+        if (!pipelineComplete) {
+          setInterruptedCsvLead.run(match.lead_id, now, batch.batch_id, row.row_number);
+          continue;
+        }
+        if (recoverCsvRow.run(match.lead_id, now, batch.batch_id, row.row_number).changes) {
+          incrementCsvBatch.run(1, 0, 1, 0, 0, 0, now, batch.batch_id);
+        }
+      }
+      const interruptedFromThisRestart = findCsvBatchRows.all(batch.batch_id)
+        .filter((row) => row.state === 'interrupted' && processingRows.some((processing) => processing.row_number === row.row_number)).length;
+      if (interruptedFromThisRestart) {
+        incrementCsvBatch.run(interruptedFromThisRestart, 0, 0, 0, 0, interruptedFromThisRestart, now, batch.batch_id);
+      }
+      const rows = findCsvBatchRows.all(batch.batch_id);
+      const queued = rows.some((row) => row.state === 'queued');
+      const interrupted = rows.some((row) => row.state === 'interrupted');
+      if (queued) setCsvBatchStatus.run('queued', now, batch.batch_id);
+      else if (interrupted) markCsvBatchInterrupted.run(now, batch.batch_id);
+      else setCsvBatchStatus.run('completed', now, batch.batch_id);
+      db.exec('COMMIT');
+      if (queued) enqueueCsvBatch(batch.batch_id);
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
 }
 
 const LEAD_FILTERS = new Map([
@@ -1718,39 +1918,29 @@ const server = http.createServer(async (req, res) => {
       const header = validateCsvHeader(parsed.rows[0]);
       const indexes = Object.fromEntries(header.map((name, index) => [name, index]));
       const dataRows = parsed.rows.slice(1);
-      if (dataRows.length > MAX_CSV_ROWS) throw new HttpError(413, 'TOO_MANY_ROWS', `CSV may contain at most ${MAX_CSV_ROWS} data rows.`);
-      const results = [];
-      for (const csvRow of dataRows) {
-        const payload = {
-          source: csvRow.values[indexes.source],
-          raw_text: csvRow.values[indexes.raw_text],
-          ...(indexes.external_id !== undefined ? { external_id: csvRow.values[indexes.external_id] || null } : {}),
-        };
-        try {
-          if (csvRow.values.length !== header.length) {
-            throw new HttpError(400, 'CSV_COLUMN_COUNT', `Expected ${header.length} columns but found ${csvRow.values.length}.`);
-          }
-          const record = await intakeLead(payload);
-          const publicRecord = publicLead(record);
-          results.push({
-            line: csvRow.line,
-            ...publicRecord,
-            status: record.duplicate ? 'duplicate' : 'saved',
-            routing_status: publicRecord.status,
-          });
-        } catch (error) {
-          if (!(error instanceof HttpError)) throw error;
-          results.push({ line: csvRow.line, status: 'error', error: { code: error.code, message: error.message } });
-        }
-      }
-      if (parsed.error) results.push({ line: parsed.error.line, status: 'error', error: { code: 'CSV_PARSE_ERROR', message: parsed.error.message } });
-      sendJson(res, 200, {
-        results,
-        saved_count: results.filter((item) => item.status === 'saved').length,
-        duplicate_count: results.filter((item) => item.status === 'duplicate').length,
-        error_count: results.filter((item) => item.status === 'error').length,
-        ...(parsed.error ? { recovery: 'Records parsed before the error were processed. Content after the ambiguous record boundary was not processed.' } : {}),
-      });
+      const totalRows = dataRows.length + (parsed.error ? 1 : 0);
+      if (totalRows > MAX_CSV_ROWS) throw new HttpError(413, 'TOO_MANY_ROWS', `CSV may contain at most ${MAX_CSV_ROWS} data rows.`);
+      if (totalRows === 0) throw new HttpError(400, 'CSV_EMPTY', 'CSV must contain at least one data row.');
+      const batchId = randomUUID();
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        insertCsvBatch.run(batchId, now, now, totalRows, parsed.error?.message || null);
+        dataRows.forEach((csvRow, index) => {
+          const malformedWidth = csvRow.values.length !== header.length;
+          insertCsvBatchRow.run(
+            batchId, index + 1, csvRow.line, 'data', csvRow.values[indexes.source] ?? null,
+            csvRow.values[indexes.raw_text] ?? null,
+            indexes.external_id === undefined ? null : csvRow.values[indexes.external_id] ?? null,
+            csvRow.values.length, header.length, malformedWidth ? 'CSV_COLUMN_COUNT' : null,
+            malformedWidth ? `Expected ${header.length} columns but found ${csvRow.values.length}.` : null, now
+          );
+        });
+        if (parsed.error) insertCsvBatchRow.run(batchId, totalRows, parsed.error.line, 'parse_error', null, null, null, null, header.length, 'CSV_PARSE_ERROR', parsed.error.message, now);
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      enqueueCsvBatch(batchId);
+      sendJson(res, 202, { batch_id: batchId, status: 'queued', total_rows: totalRows, status_url: `/api/bulk-ingest/${batchId}` });
     } catch (error) {
       if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
       console.error('CSV persistence failed:', error.message);
@@ -1758,9 +1948,30 @@ const server = http.createServer(async (req, res) => {
     }
     return;
   }
+  const csvBatchMatch = pathname.match(/^\/api\/bulk-ingest\/([^/]+)$/);
+  if (req.method === 'GET' && csvBatchMatch) {
+    try {
+      const batchId = decodeURIComponent(csvBatchMatch[1]);
+      const batch = findCsvBatch.get(batchId);
+      if (!batch) throw new HttpError(404, 'BATCH_NOT_FOUND', 'CSV batch was not found.');
+      const rows = findCsvBatchRows.all(batchId).map((row) => ({
+        row_number: row.row_number,
+        csv_line: row.csv_line,
+        status: row.state,
+        lead_id: row.lead_id,
+        error: row.error_code ? { code: row.error_code, message: row.error_message } : null,
+        ...(row.lead_id ? { lead: publicLead(findLeadById.get(row.lead_id)) } : {}),
+      }));
+      return sendJson(res, 200, { ...batch, rows, status_url: `/api/bulk-ingest/${batchId}` });
+    } catch (error) {
+      if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
+      return fail(res, 503, 'BATCH_STATUS_FAILED', 'CSV batch status could not be loaded.');
+    }
+  }
   if (process.env.NODE_ENV === 'test' && req.method === 'GET' && pathname === '/__test/provider-calls') {
     return sendJson(res, 200, {
       provider_call_count: testProviderCallCount,
+      provider_call_times: testProviderCallTimes,
       enrichment_run_count: testEnrichmentRunCount,
     });
   }
@@ -1796,6 +2007,7 @@ async function handleListenError(error) {
 
 server.on('error', (error) => { void handleListenError(error); });
 recoverInterruptedDeliveries();
+recoverCsvBatches();
 server.listen(PORT, '0.0.0.0', () => console.log(`CSX intake listening on http://localhost:${PORT}`));
 
 function shutdown() {
