@@ -79,10 +79,263 @@ function enrichmentLabel(body) {
 function routingLabel(body) {
   if (body.routing_state === 'pending') return 'Routing pending.';
   if (!body.routing_state || body.routing_state === 'not_started') return 'Routing not started.';
-  const status = ['REJECTED', 'NEEDS_REVIEW', 'AUTO_QUALIFIED'].includes(body.status)
-    ? body.status : body.routing_status;
-  return `Routing: ${status || 'NEEDS_REVIEW'} (${body.routing_reason || 'no_reason'}).`;
+  const status = body.review_decision || (['REJECTED', 'NEEDS_REVIEW', 'AUTO_QUALIFIED'].includes(body.status)
+    ? body.status : body.routing_status);
+  return `Status: ${status || 'NEEDS_REVIEW'} · original route reason: ${body.routing_reason || 'no_reason'}.`;
 }
+
+const leadListTable = document.querySelector('#lead-list');
+const leadListBody = leadListTable.querySelector('tbody');
+const leadListStatus = document.querySelector('#lead-list-status');
+const leadDetail = document.querySelector('#lead-detail');
+const reviewForm = document.querySelector('#review-form');
+const reviewFields = document.querySelector('#review-fields');
+let activeLeadFilter = 'all';
+let activeLead = null;
+
+function addCell(row, value) {
+  const cell = document.createElement('td');
+  cell.textContent = value == null || value === '' ? '—' : String(value);
+  row.append(cell);
+  return cell;
+}
+
+function displayStatus(lead) {
+  if (lead.status) return lead.status.replaceAll('_', ' ');
+  if (lead.routing_state === 'pending' || lead.extraction_state === 'pending' || lead.enrichment_state === 'pending') return 'Pending';
+  return 'Not routed';
+}
+
+async function loadLeadList() {
+  leadListStatus.textContent = 'Loading leads…';
+  try {
+    const response = await fetch(`/api/leads?filter=${encodeURIComponent(activeLeadFilter)}`);
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error?.message || 'Could not load leads.');
+    leadListBody.replaceChildren();
+    for (const lead of body.leads) {
+      const row = document.createElement('tr');
+      const leadCell = document.createElement('td');
+      const open = document.createElement('button');
+      open.className = 'lead-open';
+      open.type = 'button';
+      open.textContent = lead.lead_id;
+      open.addEventListener('click', () => { void openLead(lead.lead_id); });
+      leadCell.append(open);
+      row.append(leadCell);
+      addCell(row, lead.source);
+      addCell(row, lead.created_at ? new Date(lead.created_at).toLocaleString() : '—');
+      addCell(row, displayStatus(lead));
+      addCell(row, lead.routing_reason || (lead.routing_state === 'pending' ? 'Processing' : '—'));
+      leadListBody.append(row);
+    }
+    leadListStatus.textContent = `${body.count} lead${body.count === 1 ? '' : 's'} · ${activeLeadFilter === 'all' ? 'All' : activeLeadFilter.replaceAll('-', ' ')}`;
+  } catch (error) {
+    leadListStatus.textContent = error.message || 'Could not load leads.';
+  }
+}
+
+function appendMetadata(target, entries) {
+  target.replaceChildren();
+  for (const [name, value] of entries) {
+    const term = document.createElement('dt'); term.textContent = name;
+    const description = document.createElement('dd'); description.textContent = value == null || value === '' ? '—' : String(value);
+    target.append(term, description);
+  }
+}
+
+function showJson(element, value) {
+  element.textContent = value == null ? 'Not available.' : JSON.stringify(value, null, 2);
+}
+
+function addReviewField(labelText, name, value, type = 'text', wide = false) {
+  const wrapper = document.createElement('div');
+  if (wide) wrapper.className = 'wide-field';
+  const id = `review-${name}`;
+  const label = document.createElement('label'); label.htmlFor = id; label.textContent = labelText;
+  let input;
+  if (name === 'intent' || name === 'urgency') {
+    input = document.createElement('select');
+    const choices = name === 'intent' ? ['SALES', 'PARTNERSHIP', 'SUPPORT', 'SPAM', 'UNKNOWN'] : ['HIGH', 'MEDIUM', 'LOW'];
+    for (const choice of choices) {
+      const option = document.createElement('option'); option.value = choice; option.textContent = choice; input.append(option);
+    }
+  } else if (name === 'summary') {
+    input = document.createElement('textarea'); input.rows = 3; input.maxLength = 800;
+  } else {
+    input = document.createElement('input'); input.type = type;
+    if (name === 'confidence_score') { input.min = '0'; input.max = '1'; input.step = '0.01'; }
+    if (name === 'email') input.maxLength = 320;
+    if (name === 'company_domain') input.maxLength = 253;
+  }
+  input.id = id; input.name = name;
+  input.value = value == null ? '' : String(value);
+  wrapper.append(label, input);
+  reviewFields.append(wrapper);
+}
+
+function renderReviewFields(lead) {
+  const values = lead.extracted || {
+    contact_name: null, email: null, company_name: null, company_domain: null, budget: null,
+    intent: 'UNKNOWN', urgency: 'MEDIUM', summary: '', confidence_score: 0.5,
+  };
+  reviewFields.replaceChildren();
+  addReviewField('Contact name', 'contact_name', values.contact_name);
+  addReviewField('Email', 'email', values.email, 'email');
+  addReviewField('Company name', 'company_name', values.company_name);
+  addReviewField('Company domain', 'company_domain', values.company_domain);
+  addReviewField('Budget', 'budget', values.budget);
+  addReviewField('Intent', 'intent', values.intent);
+  addReviewField('Urgency', 'urgency', values.urgency);
+  addReviewField('Summary', 'summary', values.summary, 'text', true);
+  addReviewField('Confidence score', 'confidence_score', values.confidence_score, 'number');
+}
+
+function renderAuditEvents(events) {
+  const target = document.querySelector('#detail-audit');
+  target.replaceChildren();
+  if (!events?.length) {
+    const empty = document.createElement('p'); empty.className = 'hint'; empty.textContent = 'No review events yet.'; target.append(empty); return;
+  }
+  for (const event of events) {
+    const entry = document.createElement('article'); entry.className = 'audit-event';
+    const heading = document.createElement('strong');
+    heading.textContent = `${event.decision} · ${event.created_at}`;
+    const routing = document.createElement('p');
+    routing.textContent = `Original route: ${event.routing_status || 'Not routed'} · ${event.routing_reason || 'No routing reason'}`;
+    const changes = document.createElement('pre'); changes.textContent = JSON.stringify(event.field_changes, null, 2);
+    entry.append(heading, routing, changes);
+    if (event.review_note) { const note = document.createElement('p'); note.textContent = `Note: ${event.review_note}`; entry.append(note); }
+    target.append(entry);
+  }
+}
+
+function renderLeadDetail(lead) {
+  activeLead = lead;
+  leadDetail.hidden = false;
+  document.querySelector('#detail-heading').textContent = `${lead.source} lead · ${lead.lead_id}`;
+  document.querySelector('#detail-status').textContent = `${displayStatus(lead)}${lead.routing_reason ? ` · ${lead.routing_reason}` : ''}`;
+  appendMetadata(document.querySelector('#detail-metadata'), [
+    ['Source', lead.source], ['Created', lead.created_at], ['Extraction updated', lead.extraction_updated_at],
+    ['Enrichment updated', lead.enrichment_updated_at], ['Routed', lead.routed_at], ['Reviewed', lead.reviewed_at],
+  ]);
+  document.querySelector('#detail-raw').textContent = lead.raw_text || '';
+  const extractionState = lead.extraction_state === 'failed'
+    ? `Failed: ${lead.extraction_error?.code || 'ERROR'} — ${lead.extraction_error?.message || 'Extraction failed.'}${lead.extraction_error?.at ? ` · ${lead.extraction_error.at}` : ''}`
+    : lead.extraction_state || 'not_started';
+  document.querySelector('#detail-extraction-state').textContent = `Extraction: ${extractionState}`;
+  showJson(document.querySelector('#detail-original-extraction'), lead.original_extracted);
+  showJson(document.querySelector('#detail-current-extraction'), lead.reviewed_extracted || lead.extracted);
+  const enrichmentSummary = lead.enrichment_stale
+    ? 'Original MX/website verification is stale for the edited email or company domain.'
+    : enrichmentLabel(lead);
+  document.querySelector('#detail-enrichment').textContent = `${enrichmentSummary} ${lead.enrichment_skipped?.map((item) => `${item.check}: skipped (${item.reason})`).join(' · ') || ''} ${lead.enrichment_errors?.map((item) => `${item.check}: ${item.code} — ${item.message}`).join(' · ') || ''}`.trim();
+  showJson(document.querySelector('#detail-original-enrichment'), lead.original_enrichment);
+  appendMetadata(document.querySelector('#detail-routing'), [
+    ['Current status', displayStatus(lead)], ['Original route', lead.routing_status || 'Not routed'],
+    ['Routing reason', lead.routing_reason], ['Routing state', lead.routing_state],
+    ['Review decision', lead.review_decision], ['Review version', lead.review_version],
+  ]);
+  renderAuditEvents(lead.audit_events);
+  const reviewArea = document.querySelector('#review-area');
+  const canReview = lead.status === 'NEEDS_REVIEW' && !lead.review_decision;
+  reviewArea.hidden = !canReview;
+  document.querySelector('#review-result').textContent = '';
+  if (canReview) renderReviewFields(lead);
+}
+
+async function openLead(leadId) {
+  const detailHeading = document.querySelector('#detail-heading');
+  detailHeading.textContent = 'Loading lead…';
+  leadDetail.hidden = false;
+  try {
+    const response = await fetch(`/api/leads/${encodeURIComponent(leadId)}`);
+    const lead = await response.json();
+    if (!response.ok) throw new Error(lead.error?.message || 'Could not load lead details.');
+    renderLeadDetail(lead);
+  } catch (error) {
+    detailHeading.textContent = error.message || 'Could not load lead details.';
+  }
+}
+
+document.querySelectorAll('[data-filter]').forEach((button) => {
+  button.addEventListener('click', () => {
+    activeLeadFilter = button.dataset.filter;
+    document.querySelectorAll('[data-filter]').forEach((item) => {
+      const selected = item === button;
+      item.classList.toggle('active', selected);
+      item.setAttribute('aria-pressed', String(selected));
+    });
+    void loadLeadList();
+  });
+});
+
+document.querySelector('#back-to-list').addEventListener('click', () => { leadDetail.hidden = true; });
+document.querySelector('#export-leads').addEventListener('click', async () => {
+  const button = document.querySelector('#export-leads');
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/leads/export.csv?filter=${encodeURIComponent(activeLeadFilter)}`);
+    if (!response.ok) {
+      const body = await response.json();
+      throw new Error(body.error?.message || 'Could not export this filter.');
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url; link.download = `leads-${activeLeadFilter}.csv`;
+    document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+    leadListStatus.textContent = `Exported ${activeLeadFilter.replaceAll('-', ' ')} leads.`;
+  } catch (error) {
+    leadListStatus.textContent = error.message || 'Could not export this filter.';
+  } finally {
+    button.disabled = false;
+  }
+});
+
+reviewForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const decision = event.submitter?.dataset.decision;
+  if (!activeLead || !['APPROVED', 'REJECTED'].includes(decision)) return;
+  const extracted = {};
+  for (const field of EXTRACTION_FIELD_NAMES) {
+    const input = reviewForm.elements.namedItem(field);
+    if (field === 'confidence_score') extracted[field] = Number(input.value);
+    else if (field === 'intent' || field === 'urgency' || field === 'summary') extracted[field] = input.value;
+    else extracted[field] = input.value.trim() || null;
+  }
+  const buttons = reviewForm.querySelectorAll('button[type="submit"]');
+  buttons.forEach((button) => { button.disabled = true; });
+  showResult(document.querySelector('#review-result'), 'Saving review…');
+  try {
+    const response = await fetch(`/api/leads/${encodeURIComponent(activeLead.lead_id)}/review`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision, review_version: activeLead.review_version, extracted, review_note: document.querySelector('#review-note').value }),
+    });
+    const body = await response.json();
+    if (!response.ok) {
+      if (response.status === 409) {
+        const conflict = body.error?.message || 'Review conflict. The lead was refreshed.';
+        const leadId = activeLead.lead_id;
+        await loadLeadList();
+        await openLead(leadId);
+        showResult(document.querySelector('#review-result'), conflict, 'error');
+        return;
+      }
+      throw new Error(body.error?.message || `Review failed (${response.status}).`);
+    }
+    renderLeadDetail(body);
+    showResult(document.querySelector('#review-result'), `Lead ${body.status.toLowerCase()} and audit event saved.`, 'success');
+    await loadLeadList();
+  } catch (error) {
+    showResult(document.querySelector('#review-result'), error.message || 'Review could not be saved.', 'error');
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
+  }
+});
+
+const EXTRACTION_FIELD_NAMES = ['contact_name', 'email', 'company_name', 'company_domain', 'budget', 'intent', 'urgency', 'summary', 'confidence_score'];
+void loadLeadList();
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();

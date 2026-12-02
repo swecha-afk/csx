@@ -13,8 +13,52 @@
     <header class="page-header">
       <p class="eyebrow">CHISQUAREX · INTAKE</p>
       <h1>Lead intake</h1>
-      <p class="intro">Save an individual inquiry or import a CSV. New leads are extracted, enriched, and routed automatically; review actions and delivery come later.</p>
+      <p class="intro">Save an inquiry, review the lead queue, or import a CSV. New leads are extracted, enriched, and routed automatically.</p>
     </header>
+
+    <section class="panel dashboard-panel" aria-labelledby="dashboard-heading">
+      <div class="section-heading">
+        <div><p class="eyebrow">LEAD QUEUE</p><h2 id="dashboard-heading">Review dashboard</h2></div>
+        <button id="export-leads" class="secondary" type="button">Export to CSV</button>
+      </div>
+      <div class="filter-bar" role="group" aria-label="Filter leads by status">
+        <button type="button" class="filter-button active" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" class="filter-button" data-filter="auto-qualified" aria-pressed="false">Auto-Qualified</button>
+        <button type="button" class="filter-button" data-filter="needs-review" aria-pressed="false">Needs Review</button>
+        <button type="button" class="filter-button" data-filter="approved" aria-pressed="false">Approved</button>
+        <button type="button" class="filter-button" data-filter="rejected" aria-pressed="false">Rejected</button>
+      </div>
+      <p id="lead-list-status" class="hint" role="status" aria-live="polite">Loading leads…</p>
+      <div class="table-wrap">
+        <table id="lead-list">
+          <thead><tr><th>Lead</th><th>Source</th><th>Created</th><th>Status</th><th>Reason</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <section id="lead-detail" class="lead-detail" aria-labelledby="detail-heading" hidden>
+        <button id="back-to-list" class="back-button" type="button">← Back to list</button>
+        <h3 id="detail-heading">Lead details</h3>
+        <p id="detail-status" class="detail-status"></p>
+        <div class="detail-grid">
+          <section class="detail-card"><h4>Original message</h4><dl id="detail-metadata"></dl><pre id="detail-raw"></pre></section>
+          <section class="detail-card"><h4>Extraction</h4><p id="detail-extraction-state"></p><pre id="detail-original-extraction"></pre><p class="hint">Original extraction is retained as audit evidence.</p><pre id="detail-current-extraction"></pre></section>
+          <section class="detail-card"><h4>Email and website checks</h4><p id="detail-enrichment"></p><pre id="detail-original-enrichment"></pre></section>
+          <section class="detail-card"><h4>Original routing</h4><dl id="detail-routing"></dl></section>
+          <section class="detail-card audit-card"><h4>Audit trail</h4><div id="detail-audit"></div></section>
+        </div>
+        <section id="review-area" class="review-area" hidden>
+          <h4>Review this lead</h4>
+          <p class="hint">Edits do not change the original message or original extraction. Changing the email or company domain marks the existing verification as stale.</p>
+          <form id="review-form">
+            <div id="review-fields" class="review-fields"></div>
+            <label for="review-note">Review note (optional)</label>
+            <textarea id="review-note" rows="2" maxlength="1000"></textarea>
+            <div class="review-actions"><button class="primary approve-button" type="submit" data-decision="APPROVED">Approve</button><button class="secondary reject-button" type="submit" data-decision="REJECTED">Reject</button></div>
+          </form>
+          <p id="review-result" class="result" role="status" aria-live="polite"></p>
+        </section>
+      </section>
+    </section>
 
     <section class="panel" aria-labelledby="single-heading">
       <div class="section-heading">

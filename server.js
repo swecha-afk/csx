@@ -18,7 +18,7 @@ const MAX_CSV_BYTES = 2 * 1024 * 1024;
 const MAX_CSV_ROWS = 500;
 const SOURCES = new Set(['email', 'form', 'dm', 'transcript']);
 const DEDUPE_SCHEMA_VERSION = 2;
-const CURRENT_SCHEMA_VERSION = 5;
+const CURRENT_SCHEMA_VERSION = 6;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
 const GEMINI_TIMEOUT_MS = readPositiveInteger(process.env.GEMINI_TIMEOUT_MS, 15000, 60000);
@@ -68,6 +68,7 @@ fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 const db = new DatabaseSync(DB_PATH);
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS leads (
     lead_id TEXT PRIMARY KEY,
     source TEXT NOT NULL CHECK (source IN ('email', 'form', 'dm', 'transcript')),
@@ -85,8 +86,25 @@ db.exec(`
     enrichment_updated_at TEXT,
     routing_state TEXT NOT NULL DEFAULT 'not_started',
     status TEXT,
+    routing_status TEXT,
     routing_reason TEXT,
-    routed_at TEXT
+    routed_at TEXT,
+    review_decision TEXT,
+    reviewed_at TEXT,
+    reviewed_extracted_json TEXT,
+    review_enrichment_stale INTEGER NOT NULL DEFAULT 0,
+    review_version INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS lead_audit_events (
+    event_id TEXT PRIMARY KEY,
+    lead_id TEXT NOT NULL REFERENCES leads(lead_id),
+    event_type TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    routing_status TEXT,
+    routing_reason TEXT,
+    field_changes_json TEXT NOT NULL,
+    review_note TEXT
   );
 `);
 
@@ -117,6 +135,13 @@ function migrateDedupeSchema() {
     if (!columns.has('status')) db.exec('ALTER TABLE leads ADD COLUMN status TEXT');
     if (!columns.has('routing_reason')) db.exec('ALTER TABLE leads ADD COLUMN routing_reason TEXT');
     if (!columns.has('routed_at')) db.exec('ALTER TABLE leads ADD COLUMN routed_at TEXT');
+    if (!columns.has('routing_status')) db.exec('ALTER TABLE leads ADD COLUMN routing_status TEXT');
+    db.exec('UPDATE leads SET routing_status = status WHERE routing_status IS NULL AND status IS NOT NULL');
+    if (!columns.has('review_decision')) db.exec('ALTER TABLE leads ADD COLUMN review_decision TEXT');
+    if (!columns.has('reviewed_at')) db.exec('ALTER TABLE leads ADD COLUMN reviewed_at TEXT');
+    if (!columns.has('reviewed_extracted_json')) db.exec('ALTER TABLE leads ADD COLUMN reviewed_extracted_json TEXT');
+    if (!columns.has('review_enrichment_stale')) db.exec('ALTER TABLE leads ADD COLUMN review_enrichment_stale INTEGER NOT NULL DEFAULT 0');
+    if (!columns.has('review_version')) db.exec('ALTER TABLE leads ADD COLUMN review_version INTEGER NOT NULL DEFAULT 0');
     db.exec(`
       UPDATE leads SET routing_state = 'pending'
       WHERE routing_state = 'not_started'
@@ -182,8 +207,14 @@ const storeEnrichment = db.prepare(`
   WHERE lead_id = ?
 `);
 const storeRouting = db.prepare(`
-  UPDATE leads SET routing_state = 'complete', status = ?, routing_reason = ?, routed_at = ?
+  UPDATE leads SET routing_state = 'complete', status = ?, routing_status = ?, routing_reason = ?, routed_at = ?
   WHERE lead_id = ?
+`);
+const insertAuditEvent = db.prepare(`
+  INSERT INTO lead_audit_events (
+    event_id, lead_id, event_type, decision, created_at, routing_status, routing_reason,
+    field_changes_json, review_note
+  ) VALUES (?, ?, 'REVIEW_DECISION', ?, ?, ?, ?, ?, ?)
 `);
 
 const EXTRACTION_SYSTEM_INSTRUCTION = [
@@ -694,7 +725,7 @@ function routeLead({ rawText, extractionState, extracted, enrichment }) {
 function persistRouting(record, extractionState, extracted, enrichment) {
   const route = routeLead({ rawText: record.raw_text, extractionState, extracted, enrichment });
   const routedAt = new Date().toISOString();
-  storeRouting.run(route.status, route.routing_reason, routedAt, record.lead_id);
+  storeRouting.run(route.status, route.status, route.routing_reason, routedAt, record.lead_id);
 }
 
 async function simulatedProvider(rawText, signal) {
@@ -828,36 +859,73 @@ async function intakeLead(input) {
 }
 
 function publicLead(record) {
-  let extracted = null;
-  try { extracted = record.extracted_json ? JSON.parse(record.extracted_json) : null; } catch { /* corrupted historical extraction remains unreadable but does not hide the lead */ }
-  let enrichment = null;
-  try { enrichment = record.enrichment_json ? JSON.parse(record.enrichment_json) : null; } catch { /* keep the historical lead readable if enrichment JSON is damaged */ }
-  enrichment ||= {
+  let originalExtracted = null;
+  let reviewedExtracted = null;
+  try { originalExtracted = record.extracted_json ? JSON.parse(record.extracted_json) : null; } catch { /* keep the lead readable if extraction JSON is damaged */ }
+  try { reviewedExtracted = record.reviewed_extracted_json ? JSON.parse(record.reviewed_extracted_json) : null; } catch { /* keep the lead readable if a review snapshot is damaged */ }
+  let originalEnrichment = null;
+  try { originalEnrichment = record.enrichment_json ? JSON.parse(record.enrichment_json) : null; } catch { /* keep historical evidence visible through the stored error fields */ }
+  originalEnrichment ||= {
     domain_valid: null, is_free_email: null, website_live: null,
     website_status_code: null, website_title: null, enrichment_errors: [], enrichment_skipped: [],
   };
+  const enrichmentStale = Boolean(record.review_enrichment_stale);
+  const enrichment = enrichmentStale ? {
+    domain_valid: null,
+    is_free_email: null,
+    website_live: null,
+    website_status_code: null,
+    website_title: null,
+    enrichment_errors: [],
+    enrichment_skipped: [{ check: 'all', code: 'REVIEW_FIELDS_CHANGED', reason: 'The email or company domain changed during review; original verification is retained separately and is not evidence for the edited value.' }],
+  } : originalEnrichment;
   return {
     lead_id: record.lead_id,
     source: record.source,
     created_at: record.created_at,
     duplicate: record.duplicate,
     extraction_state: record.extraction_state,
-    extracted,
+    extracted: reviewedExtracted || originalExtracted,
+    original_extracted: originalExtracted,
+    reviewed_extracted: reviewedExtracted,
     extraction_error: record.extraction_error_code ? {
       code: record.extraction_error_code,
       message: record.extraction_error,
       at: record.extraction_error_at,
     } : null,
     extraction_updated_at: record.extraction_updated_at,
-    enrichment_state: record.enrichment_state || 'not_started',
+    enrichment_state: enrichmentStale ? 'stale' : record.enrichment_state || 'not_started',
     enrichment_updated_at: record.enrichment_updated_at || null,
     status: record.status || null,
+    routing_status: record.routing_status || record.status || null,
     routing_reason: record.routing_reason || null,
     routed_at: record.routed_at || null,
     routing_state: record.routing_state || 'not_started',
+    review_decision: record.review_decision || null,
+    reviewed_at: record.reviewed_at || null,
+    review_version: Number(record.review_version || 0),
+    enrichment_stale: enrichmentStale,
     enrichment,
+    original_enrichment: originalEnrichment,
     ...enrichment,
   };
+}
+
+function auditEventsFor(leadId) {
+  return db.prepare(`
+    SELECT event_id, event_type, decision, created_at, routing_status, routing_reason,
+           field_changes_json, review_note
+    FROM lead_audit_events WHERE lead_id = ? ORDER BY created_at ASC, rowid ASC
+  `).all(leadId).map((event) => ({
+    event_id: event.event_id,
+    event_type: event.event_type,
+    decision: event.decision,
+    created_at: event.created_at,
+    routing_status: event.routing_status,
+    routing_reason: event.routing_reason,
+    field_changes: JSON.parse(event.field_changes_json),
+    review_note: event.review_note,
+  }));
 }
 
 class HttpError extends Error {
@@ -1020,6 +1088,159 @@ function validateCsvHeader(row) {
   return normalized;
 }
 
+const LEAD_FILTERS = new Map([
+  ['all', null],
+  ['auto-qualified', 'AUTO_QUALIFIED'],
+  ['needs-review', 'NEEDS_REVIEW'],
+  ['approved', 'APPROVED'],
+  ['rejected', 'REJECTED'],
+]);
+
+function normalizeLeadFilter(value) {
+  const filter = typeof value === 'string' ? value.toLowerCase() : 'all';
+  if (!LEAD_FILTERS.has(filter)) throw new HttpError(400, 'INVALID_FILTER', 'filter must be all, auto-qualified, needs-review, approved, or rejected.');
+  return filter;
+}
+
+function queryLeadRows(filter) {
+  const status = LEAD_FILTERS.get(filter);
+  return status === null
+    ? db.prepare('SELECT * FROM leads ORDER BY created_at DESC, rowid DESC').all()
+    : db.prepare('SELECT * FROM leads WHERE status = ? ORDER BY created_at DESC, rowid DESC').all(status);
+}
+
+function validateReviewExtraction(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new HttpError(400, 'INVALID_REVIEW_FIELDS', 'extracted must be an object containing all editable extraction fields.');
+  }
+  const keys = Object.keys(value).sort();
+  const expected = [...EXTRACTION_FIELDS].sort();
+  if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) {
+    throw new HttpError(400, 'INVALID_REVIEW_FIELDS', `extracted must contain exactly: ${EXTRACTION_FIELDS.join(', ')}.`);
+  }
+  const cleaned = {};
+  const limits = { contact_name: 200, email: 320, company_name: 200, company_domain: 253, budget: 120 };
+  const emailPattern = /^[^\s@<>]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+  const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+  for (const field of NULLABLE_EXTRACTION_FIELDS) {
+    const input = value[field];
+    if (input !== null && typeof input !== 'string') throw new HttpError(400, 'INVALID_REVIEW_FIELDS', `${field} must be text or null.`);
+    const text = typeof input === 'string' ? input.trim() : '';
+    if (text.length > limits[field]) throw new HttpError(400, 'INVALID_REVIEW_FIELDS', `${field} exceeds its maximum length.`);
+    if (field === 'email' && text && !emailPattern.test(text)) throw new HttpError(400, 'INVALID_REVIEW_FIELDS', 'email must be a valid email address format.');
+    if (field === 'company_domain' && text && !domainPattern.test(text)) throw new HttpError(400, 'INVALID_REVIEW_FIELDS', 'company_domain must be a hostname without a scheme or path.');
+    cleaned[field] = text || null;
+  }
+  if (!INTENTS.has(value.intent)) throw new HttpError(400, 'INVALID_REVIEW_FIELDS', 'intent must be SALES, PARTNERSHIP, SUPPORT, SPAM, or UNKNOWN.');
+  if (!URGENCIES.has(value.urgency)) throw new HttpError(400, 'INVALID_REVIEW_FIELDS', 'urgency must be HIGH, MEDIUM, or LOW.');
+  if (typeof value.summary !== 'string' || value.summary.length > 800) {
+    throw new HttpError(400, 'INVALID_REVIEW_FIELDS', 'summary must be text of 800 characters or fewer.');
+  }
+  if (typeof value.confidence_score !== 'number' || !Number.isFinite(value.confidence_score) || value.confidence_score < 0 || value.confidence_score > 1) {
+    throw new HttpError(400, 'INVALID_REVIEW_FIELDS', 'confidence_score must be a finite number from 0 to 1.');
+  }
+  Object.assign(cleaned, {
+    intent: value.intent,
+    urgency: value.urgency,
+    summary: value.summary.trim(),
+    confidence_score: value.confidence_score,
+    missing_fields: NULLABLE_EXTRACTION_FIELDS.filter((field) => cleaned[field] === null),
+  });
+  return cleaned;
+}
+
+function parseStoredJson(value) {
+  if (!value) return null;
+  try { return JSON.parse(value); } catch { return null; }
+}
+
+function reviewLead(leadId, payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new HttpError(400, 'INVALID_REVIEW_BODY', 'Review request must be a JSON object.');
+  }
+  if (!['APPROVED', 'REJECTED'].includes(payload.decision)) {
+    throw new HttpError(400, 'INVALID_REVIEW_DECISION', 'decision must be APPROVED or REJECTED.');
+  }
+  if (!Number.isInteger(payload.review_version) || payload.review_version < 0) {
+    throw new HttpError(400, 'INVALID_REVIEW_VERSION', 'review_version must be a non-negative integer from the current lead detail.');
+  }
+  const reviewedExtraction = validateReviewExtraction(payload.extracted);
+  if (payload.review_note != null && typeof payload.review_note !== 'string') throw new HttpError(400, 'INVALID_REVIEW_NOTE', 'review_note must be text.');
+  const reviewNote = payload.review_note == null ? null : payload.review_note.trim();
+  if (reviewNote && reviewNote.length > 1000) throw new HttpError(400, 'INVALID_REVIEW_NOTE', 'review_note must be 1000 characters or fewer.');
+
+  let transactionStarted = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    transactionStarted = true;
+    const current = findLeadById.get(leadId);
+    if (!current) throw new HttpError(404, 'LEAD_NOT_FOUND', 'Lead was not found.');
+    if (current.status !== 'NEEDS_REVIEW' || current.review_decision || Number(current.review_version || 0) !== payload.review_version) {
+      throw new HttpError(409, 'REVIEW_CONFLICT', 'This lead was already reviewed or changed since it was opened. Refresh the lead list before taking another action.');
+    }
+    const originalExtraction = parseStoredJson(current.extracted_json);
+    const before = originalExtraction || {};
+    const fieldChanges = {};
+    for (const field of [...EXTRACTION_FIELDS, 'missing_fields']) {
+      const from = Object.hasOwn(before, field) ? before[field] : null;
+      const to = reviewedExtraction[field] ?? null;
+      if (JSON.stringify(from) !== JSON.stringify(to)) fieldChanges[field] = { from, to };
+    }
+    const emailChanged = (before.email ?? null) !== reviewedExtraction.email;
+    const domainChanged = (before.company_domain ?? null) !== reviewedExtraction.company_domain;
+    const staleVerification = emailChanged || domainChanged || Boolean(current.review_enrichment_stale);
+    const reviewedAt = new Date().toISOString();
+    const update = db.prepare(`
+      UPDATE leads SET status = ?, review_decision = ?, reviewed_at = ?, reviewed_extracted_json = ?,
+        review_enrichment_stale = ?, review_version = review_version + 1
+      WHERE lead_id = ? AND status = 'NEEDS_REVIEW' AND review_decision IS NULL AND review_version = ?
+    `).run(
+      payload.decision, payload.decision, reviewedAt, JSON.stringify(reviewedExtraction),
+      staleVerification ? 1 : 0, leadId, payload.review_version
+    );
+    if (update.changes !== 1) throw new HttpError(409, 'REVIEW_CONFLICT', 'This lead was already reviewed or changed since it was opened. Refresh the lead list before taking another action.');
+    insertAuditEvent.run(
+      randomUUID(), leadId, payload.decision, reviewedAt,
+      current.routing_status || current.status, current.routing_reason,
+      JSON.stringify(fieldChanges), reviewNote || null
+    );
+    db.exec('COMMIT');
+    transactionStarted = false;
+    return findLeadById.get(leadId);
+  } catch (error) {
+    if (transactionStarted) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function csvCell(value) {
+  let text = value == null ? '' : typeof value === 'string' ? value : JSON.stringify(value);
+  if (/^[\s\uFEFF]*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+const EXPORT_COLUMNS = [
+  ['lead_id', 'lead_id'], ['created_at', 'created_at'], ['source', 'source'],
+  ['status', 'status'], ['routing_status', 'routing_status'], ['routing_reason', 'routing_reason'],
+  ['routed_at', 'routed_at'], ['review_decision', 'review_decision'], ['reviewed_at', 'reviewed_at'],
+  ['raw_text', 'raw_text'], ['extracted', 'extracted'], ['original_extracted', 'original_extracted'],
+  ['enrichment', 'enrichment'], ['original_enrichment', 'original_enrichment'],
+  ['extraction_state', 'extraction_state'], ['extraction_error', 'extraction_error'],
+  ['enrichment_state', 'enrichment_state'], ['routing_state', 'routing_state'],
+];
+
+function exportLeadsCsv(rows) {
+  const lines = [EXPORT_COLUMNS.map(([header]) => csvCell(header)).join(',')];
+  for (const row of rows) {
+    const output = publicLead(row);
+    const events = auditEventsFor(row.lead_id);
+    output.raw_text = row.raw_text;
+    output.audit_events = events;
+    lines.push(EXPORT_COLUMNS.map(([, key]) => csvCell(output[key])).join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
+
 function serveStatic(res, pathname) {
   const routes = {
     '/': ['index.html', 'text/html; charset=utf-8'],
@@ -1043,7 +1264,69 @@ function serveStatic(res, pathname) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const pathname = new URL(req.url, 'http://localhost').pathname;
+  const requestUrl = new URL(req.url, 'http://localhost');
+  const pathname = requestUrl.pathname;
+  if (req.method === 'GET' && pathname === '/api/leads') {
+    try {
+      const filter = normalizeLeadFilter(requestUrl.searchParams.get('filter') || 'all');
+      const leads = queryLeadRows(filter).map(publicLead);
+      return sendJson(res, 200, { filter, count: leads.length, leads });
+    } catch (error) {
+      if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
+      console.error('Lead list failed:', error.message);
+      return fail(res, 503, 'LEAD_LIST_FAILED', 'The lead list could not be loaded.');
+    }
+  }
+  if (req.method === 'GET' && pathname === '/api/leads/export.csv') {
+    try {
+      const filter = normalizeLeadFilter(requestUrl.searchParams.get('filter') || 'all');
+      const csv = Buffer.from(exportLeadsCsv(queryLeadRows(filter)));
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Length': csv.length,
+        'Content-Disposition': `attachment; filename="leads-${filter}.csv"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      return res.end(csv);
+    } catch (error) {
+      if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
+      console.error('Lead CSV export failed:', error.message);
+      return fail(res, 503, 'EXPORT_FAILED', 'The CSV export could not be created.');
+    }
+  }
+  const reviewMatch = pathname.match(/^\/api\/leads\/([^/]+)\/review$/);
+  if (req.method === 'POST' && reviewMatch) {
+    try {
+      const leadId = decodeURIComponent(reviewMatch[1]);
+      if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+        throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json.');
+      }
+      const body = await readBody(req, MAX_JSON_BYTES);
+      let payload;
+      try { payload = JSON.parse(body); }
+      catch { throw new HttpError(400, 'MALFORMED_JSON', 'Request body must contain valid JSON.'); }
+      const record = reviewLead(leadId, payload);
+      return sendJson(res, 200, { ...publicLead(record), raw_text: record.raw_text, audit_events: auditEventsFor(record.lead_id) });
+    } catch (error) {
+      if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
+      console.error('Review decision failed:', error.message);
+      return fail(res, 503, 'REVIEW_FAILED', 'The review decision could not be saved.');
+    }
+  }
+  const leadMatch = pathname.match(/^\/api\/leads\/([^/]+)$/);
+  if (req.method === 'GET' && leadMatch) {
+    try {
+      const leadId = decodeURIComponent(leadMatch[1]);
+      const record = findLeadById.get(leadId);
+      if (!record) throw new HttpError(404, 'LEAD_NOT_FOUND', 'Lead was not found.');
+      return sendJson(res, 200, { ...publicLead(record), raw_text: record.raw_text, audit_events: auditEventsFor(record.lead_id) });
+    } catch (error) {
+      if (error instanceof HttpError) return fail(res, error.status, error.code, error.message);
+      console.error('Lead detail failed:', error.message);
+      return fail(res, 503, 'LEAD_DETAIL_FAILED', 'Lead details could not be loaded.');
+    }
+  }
   if (req.method === 'POST' && pathname === '/api/ingest') {
     try {
       if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
