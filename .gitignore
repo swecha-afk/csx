@@ -4,3 +4,4 @@ data/*.sqlite-wal
 .env
 .env.*
 !.env.example
+node_modules/

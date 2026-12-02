@@ -1,19 +1,21 @@
 # ChiSquareX lead intake
 
-Milestones 1–7 provide raw lead intake, durable persistence, cross-channel deduplication, structured LLM extraction, live email-domain and website enrichment, deterministic routing, a human review dashboard, and outbound webhook delivery through a public API, a single-lead form, and sequential CSV upload. Deployment is a later milestone.
+The app provides raw lead intake, durable persistence, cross-channel deduplication, structured LLM extraction, live email-domain and website enrichment, deterministic routing, a human review dashboard, outbound webhook delivery, and observable CSV batch processing.
 
 ## Requirements
 
-- Node.js 24 or newer (uses the built-in `node:sqlite` module)
-- No third-party packages
+- Node.js 24.22.1 (pinned in `.node-version` and `package.json`)
+- PostgreSQL via `DATABASE_URL` for hosted use; local SQLite remains available when it is unset
+- npm dependencies installed from `package-lock.json`
 
 ## Run locally
 
 ```powershell
-node server.js
+npm ci
+npm start
 ```
 
-Open http://localhost:3000. The SQLite database is created at `data/leads.sqlite` by default. Set `CSX_DB_PATH` to use another path. Set `PORT` to change the listening port.
+Open http://localhost:3000. When `DATABASE_URL` is unset, the SQLite database is created at `data/leads.sqlite`; set `CSX_DB_PATH` to use another path. When `DATABASE_URL` is present, PostgreSQL is required and startup fails clearly if it is empty, invalid, or unreachable. The app never silently switches to SQLite.
 
 ## Review dashboard
 
@@ -27,7 +29,7 @@ Export to CSV downloads only the active status filter. Fields are quoted and esc
 
 In **Webhook settings**, save or clear a destination without logging in. Production destinations must use public HTTPS. The URL is stored server-side; settings responses, lead responses, and logs expose only whether a destination is configured. Each attempt resolves the destination at send time, rejects non-public addresses, pins the request to a verified public IP, verifies TLS, applies the `WEBHOOK_TIMEOUT_MS` timeout (5 seconds by default), and does not follow redirects.
 
-A newly `AUTO_QUALIFIED` lead creates one `lead.auto_qualified` delivery event in the same SQLite transaction as its route status. A review approval creates one `lead.approved` event atomically with the review and audit event. Rejected leads, unapproved leads, duplicates, repeated decisions, and historical records do not create initial events. Event payloads contain the stable `event_id`, structured lead data, the reviewed extraction for approvals, and effective plus original enrichment fields so stale verification is explicit.
+A newly `AUTO_QUALIFIED` lead creates one `lead.auto_qualified` delivery event in the same database transaction as its route status. A review approval creates one `lead.approved` event atomically with the review and audit event. Rejected leads, unapproved leads, duplicates, repeated decisions, and historical records do not create initial events. Event payloads contain the stable `event_id`, structured lead data, the reviewed extraction for approvals, and effective plus original enrichment fields so stale verification is explicit.
 
 Open a lead to see its event IDs and timestamped attempt history. A 2xx response is `DELIVERED`; non-2xx is `FAILED`; timeout is `UNKNOWN` because the receiver may have accepted the request before the connection timed out; missing configuration is `SKIPPED`. A failed, unknown, or skipped event can be retried manually from the detail view. Retry sends the stored payload with the same event ID. A receiver can receive the first attempt and the retry, so it should deduplicate requests using `event_id` (also sent as `Idempotency-Key`). Delivery outcomes never change the lead's routing or review status. If the server restarts during an attempt, the attempt is recovered as `UNKNOWN` and remains manually retryable; it is never marked delivered based on an incomplete request.
 
@@ -35,7 +37,7 @@ Evaluator walkthrough: clear the destination, submit a fresh lead that routes to
 
 ## Gemini extraction setup
 
-New leads are saved to SQLite before extraction starts. The app uses Google's Gemini Developer API with `gemini-3.1-flash-lite` by default. Set the key in the backend PowerShell session; never put it in browser code or send it in an intake request:
+New leads are saved before extraction starts. The app uses Google's Gemini Developer API with `gemini-3.1-flash-lite` by default. Set the key in the backend PowerShell session; never put it in browser code or send it in an intake request:
 
 ```powershell
 $env:GEMINI_API_KEY = "<your Google AI Studio API key>"
@@ -75,7 +77,7 @@ The review API is `POST /api/leads/{lead_id}/review` with `decision` (`APPROVED`
 
 Webhook settings use `GET /api/webhook-settings` (returns only `configured`) and `POST /api/webhook-settings` with `{"destination_url":"https://..."}`; send `null` to clear. Retry uses `POST /api/webhook-events/{event_id}/retry`. Lead detail includes `delivery_events` and attempt outcomes but never destination URLs or saved payloads.
 
-Deduplication matches `raw_text` after normalizing CRLF/CR line endings to LF and trimming surrounding whitespace. It is cross-channel and ignores `source` and `external_id`; the original submitted text is retained. SQLite enforces a unique canonical normalized-text key. Existing duplicate rows are preserved, and the oldest row by `created_at` (then SQLite row order for ties) is used for future matches.
+Deduplication matches `raw_text` after normalizing CRLF/CR line endings to LF and trimming surrounding whitespace. It is cross-channel and ignores `source` and `external_id`; the original submitted text is retained. Both backends enforce a unique canonical normalized-text key. Existing duplicate rows are preserved, and the oldest row by `created_at` (then `lead_id` for ties) is used for future matches.
 
 ## CSV
 
@@ -101,3 +103,34 @@ node server.js
 ```
 
 For repeatable routing checks, start a separate test server with `$env:NODE_ENV="test"`, `$env:CSX_LLM_TEST_MODE="success"`, and `$env:CSX_ROUTING_TEST_MODE="fixed"`. Use unique raw text containing `M5_CONFIDENCE_074` or `M5_CONFIDENCE_075`, `M5_MX_WEBSITE_TIMEOUT`, `M5_WEBSITE_ONLY`, `M5_GMAIL_LIVE_SITE`, `M5_NO_EMAIL_LIVE_SITE`, `M5_BOTH_FAILED`, `M5_SUPPORT`, `M5_SPAM`, or `M5_UNKNOWN`, plus the example email/domain values. The gibberish fixture is `asdf qwer zxcv hjkl`. These fixed fixtures test the shared API pipeline without calling external providers.
+
+## Render and Neon deployment
+
+Create a fresh Neon project/database on its Free plan for the public demo and copy its pooled connection URL. Keep the URL in Render's Environment settings as `DATABASE_URL`; do not commit it, add it to a file, or paste it into chat. The connection hostname should include Neon’s `-pooler` endpoint. Startup uses TLS certificate and hostname verification. The database schema and the versioned data migration initialize automatically and safely on startup; do not point the public demo at the local SQLite file or a database containing unrelated data.
+
+Create one Render **Web Service** on its Free plan from this repository with:
+
+- Runtime: Node
+- Build command: `npm ci`
+- Start command: `npm start`
+- Instance count: one, because provider pacing and CSV worker coordination are in-process
+- Environment variables: `DATABASE_URL` (Neon pooled URL), and `GEMINI_API_KEY` for live extraction
+
+Node is pinned to `24.22.1` in `.node-version` and `package.json`. The service binds to `0.0.0.0` and uses Render's `PORT`. Leave `NODE_ENV` at Render's production setting; do not configure any `CSX_*_TEST_*`, `CSX_LLM_TEST_MODE`, `CSX_ENRICHMENT_TEST_MODE`, or `CSX_ROUTING_TEST_MODE` variables. Test simulators and the loopback webhook exception are only enabled by explicit test-mode gates.
+
+For a local PostgreSQL smoke run in PowerShell, enter the connection URL through a secure prompt and run the app in that same session. This avoids placing the URL in shell history or a committed file:
+
+```powershell
+$secureUrl = Read-Host "Neon pooled DATABASE_URL" -AsSecureString
+$pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureUrl)
+try {
+  $env:DATABASE_URL = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+  npm start
+} finally {
+  [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+  Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
+  $secureUrl.Dispose()
+}
+```
+
+If `DATABASE_URL` is set but empty, invalid, or unreachable, startup exits with a safe diagnostic and does not fall back to SQLite. With the variable absent, local development continues to use `data/leads.sqlite`.

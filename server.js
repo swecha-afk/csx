@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { PostgresSyncDatabase } = require('./postgres-sync');
 const { Resolver } = require('node:dns').promises;
 const https = require('node:https');
 const { isIP } = require('node:net');
@@ -10,6 +11,7 @@ const { isIP } = require('node:net');
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
+const DATABASE_URL_IS_SET = Object.hasOwn(process.env, 'DATABASE_URL');
 const DB_PATH = process.env.CSX_DB_PATH || path.join(DATA_DIR, 'leads.sqlite');
 const PORT = Number(process.env.PORT || 3000);
 const MAX_JSON_BYTES = 1024 * 1024;
@@ -69,11 +71,14 @@ function readPositiveInteger(raw, fallback, max) {
   return value > 0 ? value : fallback;
 }
 
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-const db = new DatabaseSync(DB_PATH);
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
+if (DATABASE_URL_IS_SET && !process.env.DATABASE_URL.trim()) {
+  throw new Error('DATABASE_URL is set but empty. SQLite fallback is disabled when DATABASE_URL is set.');
+}
+if (!DATABASE_URL_IS_SET) fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+const db = DATABASE_URL_IS_SET
+  ? new PostgresSyncDatabase(process.env.DATABASE_URL)
+  : new DatabaseSync(DB_PATH);
+const bootstrapSchema = `
   CREATE TABLE IF NOT EXISTS leads (
     lead_id TEXT PRIMARY KEY,
     source TEXT NOT NULL CHECK (source IN ('email', 'form', 'dm', 'transcript')),
@@ -170,13 +175,76 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS csv_batches_status_created_idx ON csv_batches(status, created_at);
   CREATE INDEX IF NOT EXISTS csv_batch_rows_state_idx ON csv_batch_rows(batch_id, state, row_number);
-`);
+`;
+if (DATABASE_URL_IS_SET) db.exec(bootstrapSchema);
+else db.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; ${bootstrapSchema}`);
 
 function normalizeRawText(rawText) {
   return rawText.replace(/\r\n?/g, '\n').trim();
 }
 
+function migratePostgresSchema() {
+  db.exec('BEGIN');
+  try {
+    db.exec('SELECT pg_advisory_xact_lock(729133014)');
+    db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    )`);
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS raw_text_key TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS dedupe_canonical INTEGER NOT NULL DEFAULT 1');
+    db.exec("ALTER TABLE leads ADD COLUMN IF NOT EXISTS extraction_state TEXT NOT NULL DEFAULT 'not_started'");
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS extracted_json TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS extraction_error_code TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS extraction_error TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS extraction_error_at TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS extraction_updated_at TEXT');
+    db.exec("ALTER TABLE leads ADD COLUMN IF NOT EXISTS enrichment_state TEXT NOT NULL DEFAULT 'not_started'");
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS enrichment_json TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS enrichment_updated_at TEXT');
+    db.exec("ALTER TABLE leads ADD COLUMN IF NOT EXISTS routing_state TEXT NOT NULL DEFAULT 'not_started'");
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS status TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS routing_reason TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS routed_at TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS routing_status TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS review_decision TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS reviewed_at TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS reviewed_extracted_json TEXT');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS review_enrichment_stale INTEGER NOT NULL DEFAULT 0');
+    db.exec('ALTER TABLE leads ADD COLUMN IF NOT EXISTS review_version INTEGER NOT NULL DEFAULT 0');
+    db.exec("UPDATE leads SET routing_status = status WHERE routing_status IS NULL AND status IS NOT NULL");
+    db.exec(`UPDATE leads SET routing_state = 'pending'
+      WHERE routing_state = 'not_started'
+        AND (extraction_state = 'pending' OR enrichment_state = 'pending')`);
+
+    const migration = db.prepare('SELECT version FROM schema_migrations WHERE version = ?').get(1);
+    if (!migration) {
+      const rows = db.prepare('SELECT lead_id, raw_text FROM leads ORDER BY created_at ASC, lead_id ASC').all();
+      const seen = new Set();
+      const update = db.prepare('UPDATE leads SET raw_text_key = ?, dedupe_canonical = ? WHERE lead_id = ?');
+      for (const row of rows) {
+        const key = normalizeRawText(row.raw_text);
+        const canonical = seen.has(key) ? 0 : 1;
+        seen.add(key);
+        update.run(key, canonical, row.lead_id);
+      }
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS leads_raw_text_key_canonical_unique
+        ON leads(raw_text_key) WHERE dedupe_canonical = 1`);
+      db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+        .run(1, new Date().toISOString());
+    } else {
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS leads_raw_text_key_canonical_unique
+        ON leads(raw_text_key) WHERE dedupe_canonical = 1`);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 function migrateDedupeSchema() {
+  if (DATABASE_URL_IS_SET) return migratePostgresSchema();
   db.exec('BEGIN IMMEDIATE');
   try {
     const columns = new Set(db.prepare('PRAGMA table_info(leads)').all().map((column) => column.name));
@@ -257,7 +325,7 @@ const insertLead = db.prepare(
    ON CONFLICT(raw_text_key) WHERE dedupe_canonical = 1 DO NOTHING`
 );
 const findCanonicalLead = db.prepare(
-  'SELECT * FROM leads WHERE raw_text_key = ? AND dedupe_canonical = 1 ORDER BY created_at ASC, rowid ASC LIMIT 1'
+  'SELECT * FROM leads WHERE raw_text_key = ? AND dedupe_canonical = 1 ORDER BY created_at ASC, lead_id ASC LIMIT 1'
 );
 const findLeadById = db.prepare('SELECT * FROM leads WHERE lead_id = ?');
 const storeExtraction = db.prepare(`
@@ -298,7 +366,7 @@ const listDeliveryAttempts = db.prepare(`
   SELECT attempt_id, attempt_number, started_at, completed_at, outcome, http_status, error_code, error_message
   FROM delivery_attempts WHERE event_id = ? ORDER BY attempt_number ASC
 `);
-const listDeliveryEvents = db.prepare(`SELECT * FROM delivery_events WHERE lead_id = ? ORDER BY created_at ASC, rowid ASC`);
+const listDeliveryEvents = db.prepare(`SELECT * FROM delivery_events WHERE lead_id = ? ORDER BY created_at ASC, event_id ASC`);
 const insertCsvBatch = db.prepare(`INSERT INTO csv_batches (batch_id, status, created_at, updated_at, total_rows, recovery_message)
   VALUES (?, 'queued', ?, ?, ?, ?)`);
 const insertCsvBatchRow = db.prepare(`INSERT INTO csv_batch_rows (
@@ -1287,7 +1355,7 @@ function auditEventsFor(leadId) {
   return db.prepare(`
     SELECT event_id, event_type, decision, created_at, routing_status, routing_reason,
            field_changes_json, review_note
-    FROM lead_audit_events WHERE lead_id = ? ORDER BY created_at ASC, rowid ASC
+    FROM lead_audit_events WHERE lead_id = ? ORDER BY created_at ASC, event_id ASC
   `).all(leadId).map((event) => ({
     event_id: event.event_id,
     event_type: event.event_type,
@@ -1594,8 +1662,8 @@ function normalizeLeadFilter(value) {
 function queryLeadRows(filter) {
   const status = LEAD_FILTERS.get(filter);
   return status === null
-    ? db.prepare('SELECT * FROM leads ORDER BY created_at DESC, rowid DESC').all()
-    : db.prepare('SELECT * FROM leads WHERE status = ? ORDER BY created_at DESC, rowid DESC').all(status);
+    ? db.prepare('SELECT * FROM leads ORDER BY created_at DESC, lead_id DESC').all()
+    : db.prepare('SELECT * FROM leads WHERE status = ? ORDER BY created_at DESC, lead_id DESC').all(status);
 }
 
 function validateReviewExtraction(value) {

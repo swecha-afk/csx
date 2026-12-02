@@ -1,0 +1,17 @@
+{
+  "name": "chisquarex-lead-triage",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ChiSquareX Lead Triage service",
+  "main": "server.js",
+  "engines": {
+    "node": "24.22.1"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js && node --check postgres-sync.js && node --check postgres-worker.js"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}
